@@ -3606,6 +3606,8 @@ async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
     })();
 
     const deezerPromise = (async () => {
+      // Deezer public REST endpoint omits CORS headers in browsers; only query via backend proxy when API_BASE is active.
+      if (!API_BASE) return [];
       try {
         const dzUrl = `https://api.deezer.com/search?q=${encodeURIComponent(cleanQuery)}&limit=30`;
         const res = await fetch(dzUrl, { signal: abortController.signal });
@@ -4794,20 +4796,26 @@ function renderContent() {
       }
     }
 
-    // Spotify Fallback Banner (Informs user that results were fetched from Spotify & Global Catalogue)
+    // Online Discovery Banner (honestly states which providers returned results)
     let spotifyBannerHTML = "";
     if (AppState.isSpotifyFallbackResults && displayList.length > 0) {
+      const bannerTitle = jioCount > 0
+        ? "Discovered online across JioSaavn &amp; Global Music Catalogue"
+        : "Not in local catalogue — Retrieved from Global Music Catalogue";
+      const bannerBadge = jioCount > 0 && spotifyCount > 0
+        ? "✓ JioSaavn + Online"
+        : (jioCount > 0 ? "✓ JioSaavn Live" : "✓ Online Verified");
       spotifyBannerHTML = `
         <div class="spotify-fallback-banner">
           <div style="display:flex; align-items:center; gap:12px;">
-            <span style="font-size:1.6rem;">🟢</span>
+            <span style="font-size:1.6rem;">🌐</span>
             <div>
-              <strong style="color:#fff; font-size:0.98rem; display:block;">Song not found in JioSaavn — Retrieved from Spotify &amp; Global Catalogue</strong>
-              <span style="color:var(--text-dim); font-size:0.82rem;">Play directly on this page or download MP3 to your device without leaving the website.</span>
+              <strong style="color:#fff; font-size:0.98rem; display:block;">${bannerTitle}</strong>
+              <span style="color:var(--text-dim); font-size:0.82rem;">Matched while keeping your exact search "${escapeHTML(AppState.searchQuery)}".</span>
             </div>
           </div>
           <span class="spotify-fallback-badge">
-            ✓ Spotify Online
+            ${bannerBadge}
           </span>
         </div>
       `;

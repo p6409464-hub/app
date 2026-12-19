@@ -3041,13 +3041,19 @@ body {
     line-height: 1.4;
   }
   .songs-grid {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
+    width: 100%;
+    max-width: 100%;
   }
   .song-card {
     padding: 10px;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    box-sizing: border-box;
   }
   .card-title {
     font-size: 0.88rem;
@@ -5453,5 +5459,54 @@ body {
   .voice-lang-pill {
     padding: 3px 6px;
     font-size: 0.64rem;
+  }
+}
+
+/* Rock-solid Mobile Grid & Card Containment (prevents broken images or long titles stretching past 390px) */
+.songs-grid {
+  width: 100%;
+  max-width: 100%;
+}
+
+.song-card {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.song-card .card-cover,
+.song-card .card-thumb-wrap,
+.song-card .card-thumb {
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.song-card img {
+  width: 100%;
+  max-width: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+@media (max-width: 640px) {
+  .songs-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+  }
+  .player-extra-actions {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+  .section-badge {
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 380px) {
+  .songs-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 }
