@@ -92,11 +92,14 @@ const API_BASE = configuredApi ? configuredApi.replace(/\/+$/, "") : "";
 const AppState = {
   masterSongs: [],       // Immutable master catalogue (never mutated or permanently filtered)
   songs: [],             // Active browsing list
-  searchResults: [],     // Current search matches
+  searchResults: [],     // Current primary direct search matches
+  relatedResults: [],    // Genuinely related songs (separate from exact matches)
+  spellingSuggestions: [], // Separate "Did you mean..." suggestions (never overwrites user input)
+  searchHistory: safeGetStorage("pranesh_hub_search_history", []),
   jioResults: [],        // JioSaavn matches for active query
   spotifyResults: [],    // Spotify matches for active query
   searchSourceFilter: "all", // "all" | "jiosaavn" | "spotify"
-  searchQuery: "",       // Active raw search query
+  searchQuery: "",       // Active EXACT raw search query (never rewritten)
   normalizedQuery: "",   // Active normalized search query
   isSearching: false,
   isSpotifyFallbackResults: false,
@@ -104,7 +107,10 @@ const AppState = {
   searchRequestId: 0,    // Monotonic ID preventing async race conditions
   searchDebounceTimer: null,
   activeSearchAbortController: null,
+  activeOnlineAbortController: null,
+  activeBackendAbortController: null,
   searchError: null,     // Holds error state for user retry
+  consecutivePlaybackErrors: 0,
   currentSong: null,
   currentSongIndex: -1,
   isPlaying: false,
@@ -233,6 +239,8 @@ const DOM = {
 
 function refreshDOMElements() {
   if (typeof document === "undefined") return;
+  DOM.searchForm = document.getElementById("searchForm");
+  DOM.searchSubmitBtn = document.getElementById("searchSubmitBtn");
   DOM.searchInput = document.getElementById("searchInput");
   DOM.clearSearchBtn = document.getElementById("clearSearchBtn");
   DOM.voiceSearchBtn = document.getElementById("voiceSearchBtn");
@@ -479,50 +487,116 @@ function setupEventListeners() {
       }
     });
   }
-  // Live Instant Search Bar with 0ms deterministic local response & spell-check auto-correction
+  // Live Instant Search Bar — ALWAYS preserves exact user input (never overwrites letters!)
+  const saveSearchHistory = (query) => {
+    const clean = (query || "").trim();
+    if (!clean || clean.length < 2) return;
+    const lower = clean.toLowerCase();
+    AppState.searchHistory = [clean, ...(AppState.searchHistory || []).filter(h => String(h).toLowerCase() !== lower)].slice(0, 12);
+    safeSetStorage("pranesh_hub_search_history", AppState.searchHistory);
+  };
+
+  const scrollToSearchResults = () => {
+    const target = DOM.contentContainer || document.getElementById("contentContainer");
+    if (target && typeof target.scrollIntoView === "function") {
+      try {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      } catch (_) {
+        target.scrollIntoView();
+      }
+    }
+  };
+
+  const hideSearchSuggestions = () => {
+    const box = document.getElementById("searchSuggestionsBox") || DOM.searchSuggestionsBox;
+    if (box) box.style.display = "none";
+  };
+
+  const triggerExplicitSearch = (shouldScroll = true) => {
+    if (!DOM.searchInput) return;
+    const exactQuery = DOM.searchInput.value; // Exact text, NEVER altered!
+    hideSearchSuggestions();
+    if (exactQuery && exactQuery.trim()) {
+      saveSearchHistory(exactQuery);
+    }
+    executeSearch(exactQuery, { explicitSubmit: true });
+    // On mobile viewports, dismiss virtual keyboard so results are immediately visible
+    if (typeof window !== "undefined" && window.innerWidth <= 768 && typeof DOM.searchInput.blur === "function") {
+      DOM.searchInput.blur();
+    }
+    if (shouldScroll && exactQuery && exactQuery.trim()) {
+      setTimeout(scrollToSearchResults, 60);
+    }
+  };
+
+  // Expose helper for suggestion dropdown / history chips
+  if (typeof window !== "undefined") {
+    window._saveSearchHistory = saveSearchHistory;
+    window._scrollToSearchResults = scrollToSearchResults;
+  }
+
+  let searchInputDebounceTimer = null;
+  if (DOM.searchForm) {
+    DOM.searchForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearTimeout(searchInputDebounceTimer);
+      triggerExplicitSearch(true);
+    });
+  }
+
+  if (DOM.searchSubmitBtn && !DOM.searchForm) {
+    DOM.searchSubmitBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      clearTimeout(searchInputDebounceTimer);
+      triggerExplicitSearch(true);
+    });
+  }
+
   if (DOM.searchInput) {
-    let searchInputDebounceTimer = null;
     DOM.searchInput.addEventListener("input", (e) => {
       clearTimeout(searchInputDebounceTimer);
       const val = e.target.value;
+      if (DOM.clearSearchBtn) {
+        DOM.clearSearchBtn.style.display = val && val.length > 0 ? "inline-flex" : "none";
+      }
       if (!val || !val.trim()) {
         executeSearch("");
+        if (typeof window !== "undefined" && typeof window._renderSearchSuggestions === "function") {
+          window._renderSearchSuggestions("");
+        }
         return;
       }
-      // 180ms debounce ensures smooth, responsive typing without mobile keyboard lag or frame drops
+      // 200ms debounce keeps Android/mobile typing smooth and never overwrites user input
       searchInputDebounceTimer = setTimeout(() => {
         executeSearch(val);
-      }, 180);
+        if (typeof window !== "undefined" && typeof window._renderSearchSuggestions === "function") {
+          window._renderSearchSuggestions(val);
+        }
+      }, 200);
     });
 
     DOM.searchInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
+        // Let suggestion keyboard navigation handle Enter when a suggestion is highlighted
+        if (e.defaultPrevented) return;
+        e.preventDefault();
         clearTimeout(searchInputDebounceTimer);
-        if (AppState.correctedQuery && DOM.searchInput) {
-          DOM.searchInput.value = AppState.correctedQuery;
-        }
-        executeSearch(DOM.searchInput.value);
-        if (AppState.searchResults.length > 0) {
-          playSong(AppState.searchResults[0]);
-          showToast(`🎵 Playing "${AppState.searchResults[0].title}" with related tracks in Playlist!`, "info");
-        }
+        triggerExplicitSearch(true);
       } else if (e.key === "Escape") {
         clearTimeout(searchInputDebounceTimer);
+        hideSearchSuggestions();
         if (DOM.searchInput) DOM.searchInput.value = "";
         executeSearch("");
-      }
-    });
-
-    DOM.searchInput.addEventListener("blur", () => {
-      if (AppState.correctedQuery && DOM.searchInput && DOM.searchInput.value.trim().toLowerCase() === AppState.searchQuery.toLowerCase()) {
-        DOM.searchInput.value = AppState.correctedQuery;
       }
     });
   }
 
   // Clear Search Button
   if (DOM.clearSearchBtn) {
-    DOM.clearSearchBtn.addEventListener("click", () => {
+    DOM.clearSearchBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      clearTimeout(searchInputDebounceTimer);
+      hideSearchSuggestions();
       if (DOM.searchInput) {
         DOM.searchInput.value = "";
         DOM.searchInput.focus();
@@ -734,25 +808,35 @@ function setupEventListeners() {
 
   audioPlayer.addEventListener("ended", handleTrackEnded);
 
-  audioPlayer.addEventListener("error", (e) => {
-    console.error("Audio playback error:", e);
+  audioPlayer.addEventListener("playing", () => {
+    AppState.consecutivePlaybackErrors = 0;
     AppState.isLoading = false;
-    AppState.isPlaying = false;
-    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "▶";
+    AppState.isPlaying = true;
+    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏸";
+    if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "⏸";
+    if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "NOW PLAYING";
+    if (DOM.featuredSoundwave) DOM.featuredSoundwave.classList.add("playing");
     updatePlayingCardHighlight();
+    renderPlaylistDrawer();
+  });
 
-    // If an alternative CDN URL exists, try it once
-    if (AppState.currentSong && AppState.currentSong.audio_url && audioPlayer.src !== AppState.currentSong.audio_url) {
-      console.log("Retrying audio playback with alternate CDN source...");
-      audioPlayer.src = AppState.currentSong.audio_url;
-      audioPlayer.play().catch(() => {});
-      return;
+  audioPlayer.addEventListener("waiting", () => {
+    AppState.isLoading = true;
+    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏳";
+    if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "BUFFERING...";
+  });
+
+  audioPlayer.addEventListener("canplay", () => {
+    AppState.isLoading = false;
+    if (AppState.isPlaying) {
+      if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏸";
+      if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "⏸";
+      if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "NOW PLAYING";
     }
+  });
 
-    showToast("⚠️ This audio stream is currently unavailable. Playing next track...", "error");
-    setTimeout(() => {
-      playNextSong();
-    }, 1200);
+  audioPlayer.addEventListener("error", (e) => {
+    handleAudioPlaybackError(AppState.currentSong, e);
   });
 
   // Seekbar Control
@@ -1039,6 +1123,23 @@ function containsTamilScript(str) {
   return /[\u0B80-\u0BFF]/.test(str);
 }
 
+function containsNonLatinScript(str) {
+  if (!str) return false;
+  // Matches Tamil, Devanagari (Hindi/Marathi/Sanskrit), Bengali, Gurmukhi (Punjabi),
+  // Gujarati, Odia, Telugu, Kannada, Malayalam, Urdu/Arabic, CJK, Korean Hangul, etc.
+  return /[^\u0000-\u007F\u00C0-\u024F]/.test(String(str));
+}
+
+function normalizeMultilingualText(str) {
+  if (!str) return "";
+  return String(str)
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/['’`"“”«».,!?;:()\[\]{}\-_/\\|@#$%^&*~+=]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function transliterateTamilToEnglish(text) {
   if (!text) return '';
   let out = '';
@@ -1081,12 +1182,13 @@ function transliterateTamilToEnglish(text) {
   }
 
   // Intervocalic & nasal-consonant phonetic naturalization for Tamil
+  // (e.g., ம்ப -> mb as in "சம்பா" -> "samba", ந்த -> nth/ndh, ங்க -> ng, ண்ட -> nd)
   return out
     .replace(/([aeiou])t([aeiou])/g, '$1d$2')
-    .replace(/aay(\b|$)/g, 'ai$1')
+    .replace(/mp(?=[aeiou])/g, 'mb')
+    .replace(/nt(?=[aeiou])/g, 'nd')
     .replace(/ngk/g, 'ng')
-    .replace(/nt/g, 'nd')
-    .replace(/nth/g, 'nth')
+    .replace(/aay(\b|$)/g, 'ai$1')
     .replace(/nral/g, 'ndral')
     .replace(/nru/g, 'ndru')
     .replace(/nra/g, 'ndra')
@@ -1400,7 +1502,9 @@ var _canonInvertedIndex = null;
 
 function indexSingleSong(s) {
   if (!s || !_tokenInvertedIndex || !_canonInvertedIndex || !_catalogueVocabMap) return;
-  const text = `${s.title || ""} ${s.album || ""} ${s.artist || ""} ${(s.tags || []).join(" ")}`.toLowerCase();
+  const altTitlesText = Array.isArray(s.alt_titles) ? s.alt_titles.join(" ") : (Array.isArray(s.alternate_titles) ? s.alternate_titles.join(" ") : (s.alt_titles || s.alternate_titles || ""));
+  const rawCombined = `${s.title || ""} ${altTitlesText} ${s.album || ""} ${s.movie || ""} ${s.artist || ""} ${s.singer || ""} ${s.composer || ""} ${s.music_director || ""} ${s.lyricist || ""} ${s.lyrics_snippet || ""} ${(s.tags || []).join(" ")}`;
+  const text = rawCombined.toLowerCase();
   const words = text.split(/[^a-z0-9]+/);
   for (const w of words) {
     if (w.length >= 2) {
@@ -1420,6 +1524,16 @@ function indexSingleSong(s) {
       if (canon) {
         if (!_canonInvertedIndex.has(canon)) _canonInvertedIndex.set(canon, []);
         _canonInvertedIndex.get(canon).push(s);
+      }
+    }
+  }
+  // Index non-Latin Unicode tokens directly (Tamil, Hindi, Malayalam, Telugu, Kannada, etc.)
+  if (containsNonLatinScript(rawCombined)) {
+    const uniWords = normalizeMultilingualText(rawCombined).split(" ");
+    for (const uw of uniWords) {
+      if (uw.length >= 2 && containsNonLatinScript(uw)) {
+        if (!_tokenInvertedIndex.has(uw)) _tokenInvertedIndex.set(uw, []);
+        _tokenInvertedIndex.get(uw).push(s);
       }
     }
   }
@@ -1656,7 +1770,16 @@ function decodeHtmlEntities(str) {
 function prepareSongSearchMetadata(song) {
   const title = decodeHtmlEntities(song.title || song.name || "");
   const artist = decodeHtmlEntities(song.artist || song.singer || song.artists || "");
+  const singer = decodeHtmlEntities(song.singer || "");
+  const composer = decodeHtmlEntities(song.composer || song.music_director || "");
+  const lyricist = decodeHtmlEntities(song.lyricist || "");
   const album = decodeHtmlEntities(song.album || song.movie || "");
+  const movie = decodeHtmlEntities(song.movie || "");
+  const lyricsMeta = decodeHtmlEntities(song.lyrics_snippet || song.lyrics || song.subtitle || "");
+  const rawAltTitles = song.alt_titles || song.alternate_titles || [];
+  const altTitles = Array.isArray(rawAltTitles)
+    ? rawAltTitles.map(t => decodeHtmlEntities(t)).filter(Boolean)
+    : (typeof rawAltTitles === "string" && rawAltTitles.trim() ? [decodeHtmlEntities(rawAltTitles.trim())] : []);
   const lang = song.language || song.lang || "";
   const category = song.category || song.genre || "";
   const rawTags = song.tags || [];
@@ -1666,7 +1789,14 @@ function prepareSongSearchMetadata(song) {
 
   const normTitle = normalizeSearchText(title);
   const normArtist = normalizeSearchText(artist);
+  const normComposer = normalizeSearchText(composer);
+  const normLyricist = normalizeSearchText(lyricist);
   const normAlbum = normalizeSearchText(album);
+  const normMovie = normalizeSearchText(movie);
+  const normLyricsMeta = normalizeSearchText(lyricsMeta);
+  const normAltTitles = altTitles.map(t => normalizeSearchText(t)).filter(Boolean);
+  const compactAltTitles = altTitles.map(t => normalizeCompact(t)).filter(Boolean);
+  const rawMultilingual = normalizeMultilingualText(`${title} ${altTitles.join(" ")} ${artist} ${singer} ${composer} ${lyricist} ${album} ${movie} ${lyricsMeta}`);
   const normLang = normalizeSearchText(lang);
   const normCategory = normalizeSearchText(category);
 
@@ -1678,10 +1808,11 @@ function prepareSongSearchMetadata(song) {
   const canonTitle = toTamilCanonical(normTitle);
   const canonAlbum = toTamilCanonical(normAlbum);
   const canonArtist = toTamilCanonical(normArtist);
+  const canonComposer = toTamilCanonical(normComposer);
   const stemmedTitleTokens = titleTokens.map(w => stemTamilWord(w).stem);
   const canonTitleTokens = titleTokens.map(toTamilCanonical);
 
-  const rawCorpus = [normTitle, normArtist, normAlbum, normLang, normCategory, ...normTags].join(" ");
+  const rawCorpus = [normTitle, ...normAltTitles, normArtist, normComposer, normLyricist, normAlbum, normMovie, normLyricsMeta, normLang, normCategory, ...normTags].filter(Boolean).join(" ");
   const compactCorpus = normalizeCompact(rawCorpus);
   const phoneticCorpus = toPhonetic(rawCorpus);
   const pTitle = toPhonetic(normTitle);
@@ -1700,7 +1831,14 @@ function prepareSongSearchMetadata(song) {
     category: category,
     _normTitle: normTitle,
     _normArtist: normArtist,
+    _normComposer: normComposer,
+    _normLyricist: normLyricist,
     _normAlbum: normAlbum,
+    _normMovie: normMovie,
+    _normLyricsMeta: normLyricsMeta,
+    _normAltTitles: normAltTitles,
+    _compactAltTitles: compactAltTitles,
+    _rawMultilingual: rawMultilingual,
     _normLang: normLang,
     _normCategory: normCategory,
     _normTags: normTags,
@@ -1712,6 +1850,7 @@ function prepareSongSearchMetadata(song) {
     _canonTitle: canonTitle,
     _canonAlbum: canonAlbum,
     _canonArtist: canonArtist,
+    _canonComposer: canonComposer,
     _pTitle: pTitle,
     _pAlbum: pAlbum,
     _pArtist: pArtist,
@@ -1723,7 +1862,7 @@ function prepareSongSearchMetadata(song) {
     _pTitleTokens: titleTokens.map(w => toPhonetic(w)).filter(Boolean),
     _pAlbumTokens: albumTokens.map(w => toPhonetic(w)).filter(Boolean),
     _pArtistTokens: artistTokens.map(w => toPhonetic(w)).filter(Boolean),
-    _targetText: `${normTitle} ${normAlbum} ${normArtist}`,
+    _targetText: `${normTitle} ${normAltTitles.join(" ")} ${normAlbum} ${normMovie} ${normArtist} ${normComposer} ${normLyricist} ${normLyricsMeta}`.trim(),
     _albumFirst: albumTokens[0] || "",
     _compound1: `${normTitle} ${normAlbum}`,
     _compound2: `${normAlbum} ${normTitle}`,
@@ -1941,7 +2080,12 @@ function deduplicateToOriginals(rawResults, rawQuery = "", isMovieTarget = false
     originals.push(items[0]);
   }
 
-  originals.sort((a, b) => b.score - a.score);
+  originals.sort((a, b) => {
+    const stageA = a.stage || 5;
+    const stageB = b.stage || 5;
+    if (stageA !== stageB) return stageA - stageB;
+    return b.score - a.score;
+  });
   return originals.map(o => o.song);
 }
 
@@ -2019,17 +2163,15 @@ function isAmateurCoverOrKaraoke(title, artist = "", album = "") {
 
 function buildQueryContext(rawQuery) {
   if (!rawQuery) return null;
+  const rawMultilingualQ = normalizeMultilingualText(rawQuery);
+  const hasNonLatin = containsNonLatinScript(rawQuery);
   const normQ = normalizeSearchText(rawQuery);
   const compactQ = normalizeCompact(rawQuery);
-  if (!normQ && !compactQ) return null;
+  if (!normQ && !compactQ && !rawMultilingualQ) return null;
 
+  // Preserve the user's exact query terms! Do NOT silently rewrite/autocorrect cleanQ.
   const noiseRegex = /\b(movice|movies|movie|movi|moive|movei|films|film|flims|flim|filam|padangal|padam|cinema|cinemas|theatre|theatres|soundtracks|soundtrack|ost|albums|album|songs|song|sngs|sng|paatu|paattu|pattu|geetham|mp3|tracks|track|audios|audio|full|original|hits|hit|classics|classic|evergreen|golden|blockbusters|blockbuster|popular)\b/gi;
   let cleanQ = normQ.replace(noiseRegex, " ").replace(/\s+/g, " ").trim();
-  const typoCorrected = correctSearchQuery(normQ);
-  if (typoCorrected && typoCorrected !== normQ) {
-    const cleanTypo = typoCorrected.replace(noiseRegex, " ").replace(/\s+/g, " ").trim();
-    if (cleanTypo) cleanQ = cleanTypo;
-  }
   if (!cleanQ) cleanQ = normQ;
 
   const is1980to2026Query = /\b(1980\s*(?:to|-|until|through)\s*2026|1980\s+2026|1980s?\s*(?:to|-)\s*2026s?)\b/i.test(normQ) ||
@@ -2046,11 +2188,6 @@ function buildQueryContext(rawQuery) {
   // When "all songs" phrase is combined with keywords (e.g. "check all songs anirudh", "all songs 90s"), strip all songs phrase from cleanQ
   if (hasAllPhrase && remainingWithoutAll.length > 0) {
     cleanQ = remainingWithoutAll;
-    const typoRemaining = correctSearchQuery(remainingWithoutAll);
-    if (typoRemaining && typoRemaining !== remainingWithoutAll) {
-      const cleanTypo = typoRemaining.replace(allFilterWordsRegex, " ").replace(/\s+/g, " ").trim();
-      if (cleanTypo) cleanQ = cleanTypo;
-    }
   }
 
   const specificYearMatch = normQ.match(/\b(19[89]\d|20[0-2]\d)\b/);
@@ -2110,7 +2247,7 @@ function buildQueryContext(rawQuery) {
   const canonTokens = tokens.map(toTamilCanonical);
 
   return {
-    rawQuery, normQ, cleanQ, compactQ, cleanCompactQ, cleanPhoneticQ, phoneticQ,
+    rawQuery, rawMultilingualQ, hasNonLatin, normQ, cleanQ, compactQ, cleanCompactQ, cleanPhoneticQ, phoneticQ,
     qPhonetics, coreQ, qForDist, tokens, tokenRegexes,
     canonQ, cleanCanonQ, stemTokens, canonTokens,
     is1980to2026Query, isPureAllSongsQuery, specificYear, isSpecificYearOnly,
@@ -2204,6 +2341,11 @@ function scoreSongWithContext(song, ctx) {
   const normTitle = song._normTitle || normalizeSearchText(song.title || song.name || "");
   const normAlbum = song._normAlbum || normalizeSearchText(song.album || song.movie || "");
   const normArtist = song._normArtist || normalizeSearchText(song.artist || song.singer || "");
+  const normComposer = song._normComposer || normalizeSearchText(song.composer || song.music_director || "");
+  const normLyricist = song._normLyricist || normalizeSearchText(song.lyricist || "");
+  const normLyricsMeta = song._normLyricsMeta || normalizeSearchText(song.lyrics_snippet || song.lyrics || "");
+  const normAltTitles = song._normAltTitles || [];
+  const compactAltTitles = song._compactAltTitles || [];
   const coreTitle = song._coreTitle || cleanCoreTitle(song.title);
   const coreAlbum = song._coreAlbum || cleanCoreTitle(song.album);
   const pTitle = song._pTitle || toPhonetic(normTitle);
@@ -2213,56 +2355,97 @@ function scoreSongWithContext(song, ctx) {
   const compound1 = song._compound1 || `${normTitle} ${normAlbum}`;
   const compound2 = song._compound2 || `${normAlbum} ${normTitle}`;
   const rawTags = song._normTags || [];
+  let matchStage = 5; // 1=exact_title, 2=exact_alt_title, 3=exact_entity, 4=relevant_title, 5=related
 
-  // 0a. Direct alias or tag match (e.g. "kannukulla nikkira" in song tags for "Kannukkulle")
-  for (const tag of rawTags) {
-    if (tag === normQ || tag === cleanQ || (normQ.length >= 6 && tag === normQ)) {
+  // 0. Native Multilingual Unicode direct match (Hindi, Telugu, Malayalam, Kannada, Tamil, etc.)
+  if (ctx.hasNonLatin && ctx.rawMultilingualQ && ctx.rawMultilingualQ.length >= 2) {
+    const rawMultiTarget = song._rawMultilingual || normalizeMultilingualText(`${song.title || ""} ${song.album || ""} ${song.artist || ""}`);
+    const rawMultiTitle = normalizeMultilingualText(song.title || "");
+    if (rawMultiTitle === ctx.rawMultilingualQ) {
       matched = true;
-      score += 9500;
-      break;
+      matchStage = 1;
+      score += 45000;
+    } else if (rawMultiTitle.includes(ctx.rawMultilingualQ)) {
+      matched = true;
+      matchStage = Math.min(matchStage, 4);
+      score += 18000;
+    } else if (rawMultiTarget.includes(ctx.rawMultilingualQ)) {
+      matched = true;
+      matchStage = Math.min(matchStage, 3);
+      score += 12000;
+    }
+  }
+
+  // 0a. Stage 2: Exact alternate title / alias / tag match (e.g. "kannukulla nikkira" in song tags for "Kannukkulle")
+  const normAltExact = normAltTitles.some(at => at === normQ || at === cleanQ) ||
+    (compactQ && compactQ.length >= 4 && compactAltTitles.some(cat => cat === compactQ));
+  if (normAltExact) {
+    matched = true;
+    matchStage = Math.min(matchStage, 2);
+    score += 32000;
+  } else {
+    for (const tag of rawTags) {
+      if (tag === normQ || tag === cleanQ || (normQ.length >= 6 && tag === normQ)) {
+        matched = true;
+        matchStage = Math.min(matchStage, 2);
+        score += 9500;
+        break;
+      }
     }
   }
 
   // 0b. Compound title + album match
   if (cleanQ === compound1 || cleanQ === compound2 || normQ === compound1 || normQ === compound2) {
     matched = true;
+    matchStage = Math.min(matchStage, 2);
     score += 8500;
   } else if (cleanQ.startsWith(compound1 + " ") || cleanQ.startsWith(compound2 + " ")) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 7500;
   }
 
-  // 1. Song Title matches (Highest Priority: exact titles always score highest)
+  // 1. Stage 1 & Stage 4: Song Title matches (Highest Priority: exact titles ALWAYS score highest)
   if (coreQ && coreTitle === coreQ) {
     matched = true;
+    matchStage = 1;
     score += 25000;
   } else if (normTitle === normQ || normTitle === cleanQ) {
     matched = true;
+    matchStage = 1;
     score += 24000;
   } else if (song._canonTitle && (song._canonTitle === ctx.canonQ || song._canonTitle === ctx.cleanCanonQ)) {
     matched = true;
+    matchStage = 1;
     score += 22000;
   } else if (coreQ && coreTitle.startsWith(coreQ)) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 18000;
   } else if (normTitle.startsWith(cleanQ + " ") || normTitle.startsWith(normQ + " ")) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 16000;
   } else if (song._canonTitle && (song._canonTitle.startsWith(ctx.cleanCanonQ + " ") || song._canonTitle.startsWith(ctx.canonQ + " "))) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 15000;
   } else if (normTitle.includes(" " + cleanQ + " ") || normTitle.startsWith(cleanQ + " ") || normTitle.endsWith(" " + cleanQ) ||
              normTitle.includes(" " + normQ + " ") || normTitle.startsWith(normQ + " ") || normTitle.endsWith(" " + normQ)) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 14000;
   } else if (song._canonTitle && (song._canonTitle.includes(" " + ctx.cleanCanonQ + " ") || song._canonTitle.endsWith(" " + ctx.cleanCanonQ))) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 12000;
   } else if (cleanQ.length >= 4 && cleanQ.startsWith(normTitle + " ")) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 9000;
   } else if (cleanQ.length >= 5 && (normTitle === cleanQ || normTitle.startsWith(cleanQ + " ") || normTitle.endsWith(" " + cleanQ) || normTitle.includes(" " + cleanQ + " "))) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 8000;
   }
 
@@ -2303,19 +2486,28 @@ function scoreSongWithContext(song, ctx) {
     }
   }
 
-  // Compact title match (e.g. "naatunaatu" -> "Naatu Naatu")
+  // Compact title match (e.g. "naatunaatu" -> "Naatu Naatu", "sambanathu" -> "Samba Nathu")
   const compactTitle = song._compactTitle || normalizeCompact(normTitle);
-  if (compactQ && (compactTitle === compactQ || compactTitle.startsWith(compactQ))) {
-    matched = true;
-    score += 4000;
+  if (compactQ && compactQ.length >= 4) {
+    if (compactTitle === compactQ) {
+      matched = true;
+      matchStage = 1;
+      score += 22000;
+    } else if (compactTitle.startsWith(compactQ)) {
+      matched = true;
+      matchStage = Math.min(matchStage, 4);
+      score += 6500;
+    }
   }
 
-  // 2. Movie / Album matches (Ensures ALL songs belonging to the album are included and displayed separately!)
+  // 2. Stage 3: Movie / Album matches (Ensures ALL songs belonging to the album are included and displayed separately!)
   const albumIsComp = isCompilationAlbum(normAlbum);
   if (normAlbum === normQ || normAlbum === cleanQ || (coreQ && coreAlbum === coreQ) || (song.movie && song.movie.toLowerCase() === cleanQ)) {
     matched = true;
+    matchStage = Math.min(matchStage, 3);
     score += 15000;
     if (coreTitle.includes(coreQ) || normTitle.includes(normQ) || (cleanQ && normTitle.includes(cleanQ))) {
+      matchStage = Math.min(matchStage, 4);
       score += 8500; // Title track from same named movie (e.g. Manithan Manithan in Manithan)
     }
     if (isMovieWordInQuery) {
@@ -2323,16 +2515,20 @@ function scoreSongWithContext(song, ctx) {
     }
   } else if (!albumIsComp && (normAlbum.startsWith(cleanQ + " ") || normAlbum.startsWith(normQ + " "))) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 4000;
   } else if (!albumIsComp && cleanQ.length >= 3 && cleanQ.startsWith(normAlbum + " ")) {
     matched = true;
+    matchStage = Math.min(matchStage, 5);
     score += 3500;
   } else if (!albumIsComp && (normAlbum.includes(" " + cleanQ + " ") || normAlbum.startsWith(cleanQ + " ") || normAlbum.endsWith(" " + cleanQ) ||
              normAlbum.includes(" " + normQ + " ") || normAlbum.startsWith(normQ + " ") || normAlbum.endsWith(" " + normQ))) {
     matched = true;
+    matchStage = Math.min(matchStage, 4);
     score += 3000;
   } else if (!albumIsComp && cleanQ.length >= 5 && (normAlbum === cleanQ || normAlbum.startsWith(cleanQ + " ") || normAlbum.endsWith(" " + cleanQ) || normAlbum.includes(" " + cleanQ + " "))) {
     matched = true;
+    matchStage = Math.min(matchStage, 5);
     score += 1500;
   }
 
@@ -2340,27 +2536,40 @@ function scoreSongWithContext(song, ctx) {
   const compactAlbum = song._compactAlbum || normalizeCompact(normAlbum);
   if (compactQ && (compactAlbum === compactQ || compactAlbum.startsWith(compactQ))) {
     matched = true;
+    matchStage = Math.min(matchStage, compactAlbum === compactQ ? 3 : 4);
     score += 3500;
   }
 
-  // 3. Artist matches
-  if (normArtist === normQ || normArtist === cleanQ) {
+  // 3. Stage 3: Artist, Singer, Composer & Lyricist matches
+  if (normArtist === normQ || normArtist === cleanQ || (normComposer && (normComposer === normQ || normComposer === cleanQ)) || (normLyricist && (normLyricist === normQ || normLyricist === cleanQ))) {
     matched = true;
-    score += 3000;
-  } else if (normArtist.startsWith(cleanQ + " ") || normArtist.startsWith(normQ + " ")) {
+    matchStage = Math.min(matchStage, 3);
+    score += 12000;
+  } else if (normArtist.startsWith(cleanQ + " ") || normArtist.startsWith(normQ + " ") || (normComposer && (normComposer.startsWith(cleanQ + " ") || normComposer.includes(" " + cleanQ + " ")))) {
     matched = true;
-    score += 2500;
+    matchStage = Math.min(matchStage, 3);
+    score += 6500;
   } else if (normArtist.includes(" " + cleanQ + " ") || normArtist.startsWith(cleanQ + " ") || normArtist.endsWith(" " + cleanQ) ||
-             normArtist.includes(" " + normQ + " ") || normArtist.startsWith(normQ + " ") || normArtist.endsWith(" " + normQ)) {
+             normArtist.includes(" " + normQ + " ") || normArtist.startsWith(normQ + " ") || normArtist.endsWith(" " + normQ) ||
+             (normLyricist && normLyricist.includes(cleanQ) && cleanQ.length >= 4)) {
     matched = true;
-    score += 2000;
+    matchStage = Math.min(matchStage, 3);
+    score += 5500;
   }
 
   // Compact artist match (e.g. "arrahman", "gvprakash")
   const compactArtist = song._compactArtist || normalizeCompact(normArtist);
   if (compactQ && (compactArtist === compactQ || compactArtist.startsWith(compactQ))) {
     matched = true;
-    score += 3000;
+    matchStage = Math.min(matchStage, 3);
+    score += 5000;
+  }
+
+  // 3b. Lyrics metadata match (related stage)
+  if (normLyricsMeta && cleanQ.length >= 4 && normLyricsMeta.includes(cleanQ)) {
+    matched = true;
+    matchStage = Math.min(matchStage, 5);
+    score += 4000;
   }
 
   // 4. Phonetic matches (with vowel and letter compatibility safeguards)
@@ -2533,7 +2742,7 @@ function scoreSongWithContext(song, ctx) {
     matched = false;
   }
 
-  return { matched, score };
+  return { matched, score, stage: matched ? matchStage : 99 };
 }
 
 // Typo-tolerant relevance scorer & matcher
@@ -2549,7 +2758,7 @@ function matchSongQuery(song, rawQuery) {
   return scoreAndMatchSong(song, rawQuery).matched;
 }
 
-// Fast candidate retrieval using inverted token and canonical indexes
+// Fast candidate retrieval using inverted token and canonical indexes (Latin + Multilingual Unicode)
 function getCandidateSongs(ctx) {
   if (!_tokenInvertedIndex || !_canonInvertedIndex) return AppState.masterSongs;
   if (ctx.isPureAllSongsQuery || ctx.isPureEraQuery || ctx.isSpecificYearOnly || ctx.isGenericMovieQuery || ctx.isPureTypeQuery || ctx.is1980to2026Query) {
@@ -2557,7 +2766,8 @@ function getCandidateSongs(ctx) {
   }
 
   const tokens = ctx.tokens || [];
-  if (tokens.length === 0) return AppState.masterSongs;
+  const multiTokens = (ctx.hasNonLatin && ctx.rawMultilingualQ) ? ctx.rawMultilingualQ.split(" ").filter(t => t.length >= 2) : [];
+  if (tokens.length === 0 && multiTokens.length === 0) return AppState.masterSongs;
 
   const candidateSet = new Set();
   for (let i = 0; i < tokens.length; i++) {
@@ -2576,6 +2786,10 @@ function getCandidateSongs(ctx) {
     const list3 = _canonInvertedIndex.get(canon);
     if (list3) for (let j = 0; j < list3.length; j++) candidateSet.add(list3[j]);
   }
+  for (const mt of multiTokens) {
+    const listM = _tokenInvertedIndex.get(mt);
+    if (listM) for (let j = 0; j < listM.length; j++) candidateSet.add(listM[j]);
+  }
 
   if (candidateSet.size > 0 && candidateSet.size < AppState.masterSongs.length) {
     return Array.from(candidateSet);
@@ -2584,18 +2798,140 @@ function getCandidateSongs(ctx) {
   return AppState.masterSongs;
 }
 
-// Master search function: filters and sorts songs by typo-tolerant relevance score
-function searchMasterSongs(rawQuery) {
-  if (!rawQuery) return [...AppState.masterSongs];
+// Compute separate "Did you mean..." spelling suggestions WITHOUT overwriting the user's input
+function computeSpellingSuggestions(rawQuery, directMatchCount = 0) {
+  const trimmed = (rawQuery || "").trim();
+  if (!trimmed || trimmed.length < 3) return [];
+  const suggestions = new Set();
+  const lowerTrimmed = trimmed.toLowerCase();
+
+  // Only suggest spelling variants from known catalogue vocabulary / transliteration fixes
+  const spell = autoCorrectSearchQuery(trimmed);
+  if (spell && spell.hasCorrection && spell.corrected) {
+    const cand = spell.corrected.trim();
+    if (cand && cand.toLowerCase() !== lowerTrimmed && !containsTamilScript(trimmed)) {
+      // Only surface suggestion if it actually matches something in our catalogue
+      const candCtx = buildQueryContext(cand);
+      if (candCtx) {
+        let hasMatch = false;
+        const cands = getCandidateSongs(candCtx);
+        for (const s of cands) {
+          const r = scoreSongWithContext(s, candCtx);
+          if (r.matched && r.score >= 500) {
+            hasMatch = true;
+            break;
+          }
+        }
+        if (hasMatch) suggestions.add(cand);
+      }
+    }
+  }
+
+  // If no exact matches, also check top 2 genuine spacing/transliteration variants that exist locally
+  if (directMatchCount === 0 && typeof getSearchQueryVariants === "function") {
+    const variants = getSearchQueryVariants(trimmed).slice(1, 5);
+    for (const v of variants) {
+      if (v.toLowerCase() === lowerTrimmed) continue;
+      const vCtx = buildQueryContext(v);
+      if (!vCtx) continue;
+      const vCands = getCandidateSongs(vCtx);
+      const found = vCands.some(s => {
+        const r = scoreSongWithContext(s, vCtx);
+        return r.matched && r.score >= 500;
+      });
+      if (found) suggestions.add(v);
+      if (suggestions.size >= 3) break;
+    }
+  }
+
+  return Array.from(suggestions).slice(0, 3);
+}
+
+// Find genuinely related songs (same movie/album, composer, or primary singer) excluding already-shown direct hits
+function findRelatedSongs(directMatches, rawQuery, limit = 12) {
+  if (!Array.isArray(directMatches) || directMatches.length === 0) return [];
   const ctx = buildQueryContext(rawQuery);
-  if (!ctx) return [...AppState.masterSongs];
+  if (ctx && (ctx.isPureAllSongsQuery || ctx.isPureEraQuery || ctx.isSpecificYearOnly || ctx.isPureTypeQuery || ctx.is1980to2026Query)) {
+    return [];
+  }
+
+  const seenIds = new Set(directMatches.map(s => s.id));
+  const seenKeys = new Set(directMatches.map(s => s._canonicalKey || getSongCanonicalKey(s)));
+
+  // Only derive related songs from the top 3 highest-confidence direct matches
+  const seeds = directMatches.slice(0, 3);
+  const seedAlbums = new Set();
+  const seedArtists = new Set();
+  const seedComposers = new Set();
+
+  for (const seed of seeds) {
+    const alb = (seed._normAlbum || normalizeSearchText(seed.album || "")).trim();
+    if (alb && alb.length >= 3 && !isCompilationAlbum(alb)) seedAlbums.add(alb);
+    const comp = (seed._normComposer || normalizeSearchText(seed.composer || seed.music_director || "")).trim();
+    if (comp && comp.length >= 3) seedComposers.add(comp);
+    const firstArtist = ((seed.artist || seed.singer || "").split(/[,&]/)[0] || "").trim();
+    const normFirstArtist = normalizeSearchText(firstArtist);
+    if (normFirstArtist && normFirstArtist.length >= 3 && normFirstArtist !== "various artists" && normFirstArtist !== "unknown artist") {
+      seedArtists.add(normFirstArtist);
+    }
+  }
+
+  if (seedAlbums.size === 0 && seedArtists.size === 0 && seedComposers.size === 0) return [];
+
+  const scored = [];
+  for (const s of AppState.masterSongs) {
+    if (!s || seenIds.has(s.id)) continue;
+    const key = s._canonicalKey || getSongCanonicalKey(s);
+    if (seenKeys.has(key)) continue;
+    if (s._isDerivative) continue;
+
+    let relScore = 0;
+    const sAlb = s._normAlbum || normalizeSearchText(s.album || "");
+    const sComp = s._normComposer || normalizeSearchText(s.composer || s.music_director || "");
+    const sArt = s._normArtist || normalizeSearchText(s.artist || "");
+
+    if (sAlb && seedAlbums.has(sAlb)) relScore += 100;
+    if (sComp && seedComposers.has(sComp)) relScore += 60;
+    for (const a of seedArtists) {
+      if (sArt && (sArt === a || sArt.includes(a))) {
+        relScore += 45;
+        break;
+      }
+    }
+
+    if (relScore >= 45) {
+      scored.push({ song: s, relScore });
+    }
+  }
+
+  scored.sort((a, b) => b.relScore - a.relScore);
+  const related = [];
+  for (const item of scored) {
+    const key = item.song._canonicalKey || getSongCanonicalKey(item.song);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    related.push(item.song);
+    if (related.length >= limit) break;
+  }
+  return related;
+}
+
+// Structured multi-stage search returning exact/direct matches, related songs, and separate spelling suggestions
+function searchMasterSongsDetailed(rawQuery) {
+  if (!rawQuery) {
+    return { exactMatches: [...AppState.masterSongs], relatedSongs: [], suggestions: [], allResults: [...AppState.masterSongs], stageBreakdown: {} };
+  }
+  const ctx = buildQueryContext(rawQuery);
+  if (!ctx) {
+    return { exactMatches: [], relatedSongs: [], suggestions: [], allResults: [], stageBreakdown: {} };
+  }
 
   // Pure "Check All Songs" Query returns entire master catalogue immediately
   if (ctx.isPureAllSongsQuery) {
-    return [...AppState.masterSongs];
+    return { exactMatches: [...AppState.masterSongs], relatedSongs: [], suggestions: [], allResults: [...AppState.masterSongs], stageBreakdown: { all: AppState.masterSongs.length } };
   }
 
-  // Check if query is targeting a strict movie soundtrack
+  // Check if query is targeting a strict movie soundtrack (exact movie match -> full tracklist)
   const movieTarget = findExactMovieTarget(rawQuery);
   if (movieTarget) {
     const movieCandidates = [];
@@ -2604,59 +2940,82 @@ function searchMasterSongs(rawQuery) {
       const sCanonMovie = song._canonMovie || toTamilCanonical(cleanCoreTitle(song._extractedMovie || extractSongMovie(song)).replace(/\s+/g, ""));
       if (sCanonMovie === movieTarget.canonMovie || sCanonMovie.includes(movieTarget.canonMovie) || movieTarget.canonMovie.includes(sCanonMovie)) {
         const res = scoreSongWithContext(song, ctx);
-        movieCandidates.push({ song, score: (res.matched ? res.score : 0) + 50000 });
+        movieCandidates.push({ song, score: (res.matched ? res.score : 0) + 50000, stage: res.matched ? Math.min(res.stage, 3) : 3 });
       }
     }
     if (movieCandidates.length > 0) {
-      return deduplicateToOriginals(movieCandidates, rawQuery, true);
+      const exactMatches = deduplicateToOriginals(movieCandidates, rawQuery, true);
+      const relatedSongs = findRelatedSongs(exactMatches, rawQuery, 8);
+      return { exactMatches, relatedSongs, suggestions: [], allResults: exactMatches, stageBreakdown: { movie_soundtrack: exactMatches.length } };
     }
   }
 
-  let results = [];
-  const candidates = getCandidateSongs(ctx);
-  for (const song of candidates) {
-    const res = scoreSongWithContext(song, ctx);
-    if (res.matched && res.score >= 500) {
-      results.push({ song, score: res.score });
-    }
-  }
-
-  // Safety Fallback: If candidates was a subset and gave 0 results, retry against all masterSongs
-  if (results.length === 0 && candidates.length < AppState.masterSongs.length) {
-    for (const song of AppState.masterSongs) {
-      const res = scoreSongWithContext(song, ctx);
+  // Stage 1-4 & 5 scoring against EXACT user query (NO silent autocorrect rewrite!)
+  const runScoredSearch = (searchCtx, stageFloor = 0) => {
+    const out = [];
+    const candidates = getCandidateSongs(searchCtx);
+    for (const song of candidates) {
+      const res = scoreSongWithContext(song, searchCtx);
       if (res.matched && res.score >= 500) {
-        results.push({ song, score: res.score });
+        out.push({ song, score: res.score, stage: Math.max(res.stage || 5, stageFloor) });
       }
     }
-  }
-
-  // If initial search found 0 results, auto-correct spelling and search again!
-  if (results.length === 0) {
-    const spell = autoCorrectSearchQuery(rawQuery);
-    if (spell.hasCorrection && spell.corrected.toLowerCase() !== rawQuery.toLowerCase().trim()) {
-      const correctedCtx = buildQueryContext(spell.corrected);
-      if (correctedCtx) {
-        const corrCandidates = getCandidateSongs(correctedCtx);
-        for (const song of corrCandidates) {
-          const res = scoreSongWithContext(song, correctedCtx);
-          if (res.matched && res.score >= 500) {
-            results.push({ song, score: res.score });
-          }
-        }
-        if (results.length === 0 && corrCandidates.length < AppState.masterSongs.length) {
-          for (const song of AppState.masterSongs) {
-            const res = scoreSongWithContext(song, correctedCtx);
-            if (res.matched && res.score >= 500) {
-              results.push({ song, score: res.score });
-            }
-          }
+    if (out.length === 0 && candidates.length < AppState.masterSongs.length) {
+      for (const song of AppState.masterSongs) {
+        const res = scoreSongWithContext(song, searchCtx);
+        if (res.matched && res.score >= 500) {
+          out.push({ song, score: res.score, stage: Math.max(res.stage || 5, stageFloor) });
         }
       }
     }
+    return out;
+  };
+
+  let results = runScoredSearch(ctx, 0);
+
+  // Also test direct spacing/transliteration variations internally when no Stage 1 exact title match exists
+  // (e.g. "sambanathu" <-> "samba nathu", "சம்பா நாத்து" <-> "samba naathu", "Nee Kidaithai" <-> "Nee Kidaithal")
+  // NEVER changes the user's input text!
+  const hasExactStage1 = results.some(r => r.stage === 1);
+  if (!hasExactStage1 && typeof getSearchQueryVariants === "function") {
+    const variants = getSearchQueryVariants(rawQuery).slice(1, 16);
+    const byId = new Map(results.map(r => [r.song.id, r]));
+    for (const v of variants) {
+      const vCtx = buildQueryContext(v);
+      if (!vCtx) continue;
+      const vMatches = runScoredSearch(vCtx, 2); // Direct transliteration variation sits at Stage 2+ (below exact literal title!)
+      for (const m of vMatches) {
+        const existing = byId.get(m.song.id);
+        if (!existing || m.stage < existing.stage || (m.stage === existing.stage && m.score > existing.score)) {
+          byId.set(m.song.id, m);
+        }
+      }
+    }
+    results = Array.from(byId.values());
   }
 
-  return deduplicateToOriginals(results, rawQuery, false);
+  // Separate direct matches (Stages 1-4) from metadata/related matches (Stage 5)
+  const stageBreakdown = {};
+  for (const r of results) {
+    stageBreakdown[r.stage] = (stageBreakdown[r.stage] || 0) + 1;
+  }
+
+  const dedupedDirect = deduplicateToOriginals(results, rawQuery, false);
+  const suggestions = computeSpellingSuggestions(rawQuery, dedupedDirect.length);
+  const relatedSongs = findRelatedSongs(dedupedDirect, rawQuery, 12);
+
+  return {
+    exactMatches: dedupedDirect,
+    relatedSongs,
+    suggestions,
+    allResults: dedupedDirect,
+    stageBreakdown
+  };
+}
+
+// Master search function (backward-compatible array return): exact relevance order, NEVER overwrites input
+function searchMasterSongs(rawQuery) {
+  return searchMasterSongsDetailed(rawQuery).allResults;
 }
 
 // ==========================================================================
@@ -2864,8 +3223,17 @@ function executeSearch(rawQuery) {
     try { AppState.activeSearchAbortController.abort(); } catch (_) {}
     AppState.activeSearchAbortController = null;
   }
+  if (AppState.activeOnlineAbortController) {
+    try { AppState.activeOnlineAbortController.abort(); } catch (_) {}
+    AppState.activeOnlineAbortController = null;
+  }
+  if (AppState.activeBackendAbortController) {
+    try { AppState.activeBackendAbortController.abort(); } catch (_) {}
+    AppState.activeBackendAbortController = null;
+  }
 
   AppState.searchError = null;
+  AppState.currentPage = 1;
 
   if (!trimmed) {
     AppState.searchQuery = "";
@@ -2873,6 +3241,8 @@ function executeSearch(rawQuery) {
     AppState.correctedQuery = "";
     AppState.isSearching = false;
     AppState.searchResults = [];
+    AppState.relatedResults = [];
+    AppState.spellingSuggestions = [];
     AppState.jioResults = [];
     AppState.spotifyResults = [];
     AppState.searchSourceFilter = "all";
@@ -2894,85 +3264,67 @@ function executeSearch(rawQuery) {
     AppState.isFetchingSpotify = false;
     AppState.isSpotifyFallbackResults = false;
     AppState.searchResults = [...AppState.masterSongs];
+    AppState.relatedResults = [];
+    AppState.spellingSuggestions = [];
     AppState.jioResults = [...AppState.masterSongs];
     AppState.spotifyResults = [];
     AppState.queue = [...AppState.masterSongs];
-    if (DOM.clearSearchBtn) DOM.clearSearchBtn.style.display = "block";
+    if (DOM.clearSearchBtn) DOM.clearSearchBtn.style.display = "inline-flex";
     renderContent();
     return;
   }
 
-  // 1. Fast direct search in master catalogue first (instant pass)
-  let localMatches = searchMasterSongs(trimmed).map(s => {
+  // 1. Multi-stage search in master catalogue strictly preserving user's EXACT input!
+  //    NEVER overwrites DOM.searchInput.value or replaces results silently with a different word.
+  const detailed = searchMasterSongsDetailed(trimmed);
+  const localMatches = detailed.exactMatches.map(s => {
     if (!s.source) s.source = "jiosaavn";
     return s;
   });
 
-  // Spell-checking: check if query is misspelled against catalogue vocabulary & aliases
-  const spellCheck = autoCorrectSearchQuery(trimmed);
-  const isWrongSpelling = spellCheck.hasCorrection && (spellCheck.corrected.toLowerCase() !== trimmed.toLowerCase());
-
+  // Always preserve exact input in AppState.searchQuery; spelling suggestions stay SEPARATE!
   AppState.searchQuery = trimmed;
   AppState.normalizedQuery = normalized;
-  AppState.correctedQuery = isWrongSpelling ? spellCheck.corrected : "";
+  AppState.correctedQuery = "";
+  AppState.spellingSuggestions = detailed.suggestions || [];
+  AppState.relatedResults = detailed.relatedSongs || [];
   AppState.isSearching = true;
   AppState.searchResults = [];
-  AppState.jioResults = [];
-  AppState.spotifyResults = [];
-  AppState.searchSourceFilter = "all";
-  if (DOM.clearSearchBtn) DOM.clearSearchBtn.style.display = "block";
-
-  // 2. If wrong spelling or 0 direct matches, test corrected query
-  if (isWrongSpelling && (localMatches.length === 0 || spellCheck.corrected.length > 0)) {
-    const correctedMatches = searchMasterSongs(spellCheck.corrected).map(s => {
-      s.source = "jiosaavn";
-      return s;
-    });
-    if (correctedMatches.length > 0) {
-      if (localMatches.length === 0 || correctedMatches.length >= localMatches.length) {
-        localMatches = correctedMatches;
-      }
-      AppState.inputAutoCorrectTimer = setTimeout(() => {
-        if (DOM.searchInput && typeof DOM.searchInput.value === "string" && DOM.searchInput.value.trim().toLowerCase() === trimmed.toLowerCase()) {
-          DOM.searchInput.value = spellCheck.corrected;
-        }
-      }, 500);
-    }
-  }
-
   AppState.jioResults = [...localMatches];
   AppState.spotifyResults = [];
-
-  const effectiveSearchTerm = (localMatches.length > 0 && isWrongSpelling) ? spellCheck.corrected : trimmed;
+  AppState.searchSourceFilter = "all";
+  if (DOM.clearSearchBtn) DOM.clearSearchBtn.style.display = "inline-flex";
 
   if (localMatches.length > 0) {
-    // Song found in JioSaavn catalogue! Display IMMEDIATELY without waiting or pending spinners
+    // Exact / relevant local matches displayed IMMEDIATELY in strict stage order
     AppState.isSpotifyFallbackResults = false;
-    AppState.isFetchingSpotify = false;
+    AppState.isFetchingSpotify = true; // Subtle non-blocking sync pill while checking online APIs
     AppState.searchResults = [...localMatches];
     AppState.queue = [...localMatches];
     renderContent();
 
-    // Query Spotify & Global Online catalogue in background non-blockingly
+    // Query online authorized metadata APIs in background using the EXACT user query
     AppState.searchDebounceTimer = setTimeout(() => {
-      fetchSpotifySearchResults(effectiveSearchTerm, thisRequestId, true /* isParallel */);
-    }, 350);
+      fetchSpotifySearchResults(trimmed, thisRequestId, true /* isParallel */);
+    }, 280);
 
-    // If an optional external custom backend is configured, query asynchronously for extra live matches
+    // If an optional Flask backend is configured, query asynchronously for extra live matches
     if (API_BASE) {
       setTimeout(() => {
-        fetchBackendSearchResults(effectiveSearchTerm, thisRequestId);
-      }, 500);
+        fetchBackendSearchResults(trimmed, thisRequestId);
+      }, 320);
     }
   } else {
-    // Song NOT found in JioSaavn catalogue!
-    // Seamlessly query Spotify & Global Online catalogue IMMEDIATELY without artificial delay
+    // Zero local matches — query online authorized metadata APIs IMMEDIATELY with exact query!
     AppState.searchResults = [];
     AppState.isSpotifyFallbackResults = false;
     AppState.isFetchingSpotify = true;
     renderContent();
 
-    fetchSpotifySearchResults(effectiveSearchTerm, thisRequestId, false /* isParallel */);
+    fetchSpotifySearchResults(trimmed, thisRequestId, false /* isParallel */);
+    if (API_BASE) {
+      fetchBackendSearchResults(trimmed, thisRequestId);
+    }
   }
 }
 
@@ -2980,9 +3332,7 @@ function executeSearch(rawQuery) {
 async function fetchJioMirrorApi(pathAndQuery, signal) {
   const mirrors = [
     "https://jiosaavn-api-sage.vercel.app",
-    "https://jiosaavn-api-nine.vercel.app",
-    "https://saavn.me",
-    "https://jiosaavn-api-privatecvc2.vercel.app"
+    "https://jiosaavn-api-nine.vercel.app"
   ];
   for (const base of mirrors) {
     try {
@@ -3101,21 +3451,34 @@ function getSearchQueryVariants(cleanQuery) {
   if (lower.includes("zh")) variants.add(lower.replace(/zh/g, "l"));
   if (lower.includes("l") && !lower.includes("zh")) variants.add(lower.replace(/l/g, "zh"));
 
-  // 5. "th" <-> "dh"
+  // 5. "th" <-> "dh" & post-nasal voicing (mb <-> mp, nd <-> nt, ng <-> nk, nj <-> nc)
   if (lower.includes("dh")) variants.add(lower.replace(/dh/g, "th"));
   if (lower.includes("th")) variants.add(lower.replace(/th/g, "dh"));
+  if (lower.includes("mb")) variants.add(lower.replace(/mb/g, "mp"));
+  if (lower.includes("mp")) variants.add(lower.replace(/mp/g, "mb"));
+  if (lower.includes("nd")) variants.add(lower.replace(/nd/g, "nt"));
+  if (lower.includes("nt")) variants.add(lower.replace(/nt/g, "nd"));
+  if (lower.includes("nk")) variants.add(lower.replace(/nk/g, "ng"));
+  if (lower.includes("ng") && !lower.includes("ngk")) variants.add(lower.replace(/ng/g, "nk"));
+  if (lower.includes("nj")) variants.add(lower.replace(/nj/g, "nc"));
+
+  // 5b. Spaced <-> compact variation (e.g., "samba nathu" <-> "sambanathu")
+  if (lower.includes(" ")) {
+    const joined = lower.replace(/\s+/g, "");
+    if (joined.length >= 4) variants.add(joined);
+  }
 
   // 6. Terminal "ai" <-> "al" (e.g. kidaithai <-> kidaithal)
   if (lower.endsWith("ai")) variants.add(lower.slice(0, -2) + "al");
   if (lower.endsWith("al")) variants.add(lower.slice(0, -2) + "ai");
 
-  // 7. Unicode Tamil Script Transliteration Variant
+  // 7. Unicode Tamil Script Transliteration Variants (separate internal variation, NEVER modifies input)
   if (containsTamilScript(cleanQuery)) {
     const transliterated = transliterateTamilToEnglish(cleanQuery);
     if (transliterated) {
       const tLower = transliterated.toLowerCase().trim();
-      variants.add(tLower);
       const voiced = tLower.replace(/([aeiou])t([aeiou])/gi, "$1d$2");
+      variants.add(tLower);
       variants.add(voiced);
       [tLower, voiced].forEach(t => {
         if (t.endsWith("aay")) {
@@ -3125,14 +3488,25 @@ function getSearchQueryVariants(cleanQuery) {
         } else if (t.endsWith("ay")) {
           variants.add(t.slice(0, -2) + "ai");
           variants.add(t.slice(0, -2) + "al");
+        } else if (t.endsWith("ai")) {
+          variants.add(t.slice(0, -2) + "al");
+        } else if (t.endsWith("al")) {
+          variants.add(t.slice(0, -2) + "ai");
         }
       });
+      // Also add unvoiced/voiced Tamil nasal-stop & vowel-length pairs (e.g. "சம்பா நாத்து" -> "samba naathu" <-> "samba nathu" <-> "sampa naathu")
+      const shortForm = tLower.replace(/aa+/g, "a").replace(/ee+/g, "e").replace(/oo+/g, "o");
+      variants.add(shortForm);
+      variants.add(shortForm.replace(/\s+/g, ""));
+      variants.add(tLower.replace(/\s+/g, ""));
+      variants.add(tLower.replace(/mb/g, "mp"));
+      variants.add(tLower.replace(/mp/g, "mb"));
       const normTrans = normalizeSearchText(transliterated);
       if (normTrans) variants.add(normTrans);
     }
   }
 
-  return Array.from(variants).slice(0, 12);
+  return Array.from(variants).slice(0, 18);
 }
 
 // High-Speed In-Memory LRU Cache for External Search API results
@@ -3142,23 +3516,27 @@ const apiSearchCache = new Map();
 async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
   if (!query) return;
 
+  // Preserve exact user query! Only strip trailing generic noise words when building API query.
+  const exactQuery = String(query).trim();
   const noiseRegex = /\b(movice|movies|movie|movi|moive|movei|films|film|flims|flim|filam|padangal|padam|cinema|cinemas|theatre|theatres|soundtracks|soundtrack|ost|albums|album|songs|song|sngs|sng|paatu|paattu|pattu|geetham|mp3|tracks|track|audios|audio|full|original|hits|hit|classics|classic|evergreen|golden|blockbusters|blockbuster|popular)\b/gi;
-  let cleanQuery = correctSearchQuery(query) || query;
+  let cleanQuery = exactQuery;
   const strippedOnline = cleanQuery.replace(noiseRegex, " ").replace(/\s+/g, " ").trim();
-  if (strippedOnline) {
+  if (strippedOnline && !containsNonLatinScript(exactQuery)) {
     cleanQuery = strippedOnline;
   }
 
   // Check in-memory cache to return results in 0ms without hitting external servers
-  const cacheKey = `${cleanQuery.toLowerCase()}_${isParallel}`;
+  const cacheKey = `${exactQuery.toLowerCase()}_${isParallel}`;
   if (apiSearchCache.has(cacheKey)) {
     const cached = apiSearchCache.get(cacheKey);
     if (requestId === AppState.searchRequestId && Array.isArray(cached) && cached.length > 0) {
-      AppState.spotifyResults = cached;
+      AppState.spotifyResults = cached.filter(s => s.source === "spotify");
       AppState.isSpotifyFallbackResults = !isParallel;
       AppState.isFetchingSpotify = false;
       if (isParallel) {
-        AppState.searchResults = [...AppState.jioResults, ...cached];
+        const seenIds = new Set(AppState.jioResults.map(s => s.id));
+        const extra = cached.filter(s => !seenIds.has(s.id));
+        AppState.searchResults = [...AppState.jioResults, ...extra];
       } else {
         AppState.searchResults = cached;
       }
@@ -3169,10 +3547,11 @@ async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
   }
 
   const abortController = new AbortController();
-  AppState.activeSearchAbortController = abortController;
+  AppState.activeOnlineAbortController = abortController;
 
   try {
-    const timeoutId = setTimeout(() => abortController.abort(), 6000);
+    // 10s timeout for slow mobile data / 3G / 4G networks
+    const timeoutId = setTimeout(() => abortController.abort(), 10000);
 
     // 1. Try backend API if configured
     if (API_BASE) {
@@ -3487,18 +3866,42 @@ async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
       }
     }
 
-    // Filter out unauthentic or unrelated online tracks (only genuinely matching songs)
+    // Filter out unauthentic or unrelated online tracks (only genuinely matching songs across original query & direct transliteration variants)
+    const apiVariants = [query, ...getSearchQueryVariants(query).slice(1, 5)];
     const filteredOnline = combinedOnline.filter(s => {
-      const res = scoreAndMatchSong(s, query);
-      return res.matched && res.score >= 500;
+      for (const qv of apiVariants) {
+        const res = scoreAndMatchSong(s, qv);
+        if (res.matched && res.score >= 500) return true;
+      }
+      // Accept authentic non-Latin Unicode results returned directly by official APIs when title/album/artist shares script text
+      if (containsNonLatinScript(query)) {
+        const qNormM = normalizeMultilingualText(query);
+        const sNormM = normalizeMultilingualText(`${s.title || ""} ${s.album || ""} ${s.artist || ""}`);
+        if (qNormM && sNormM && qNormM.split(" ").some(t => t.length >= 2 && sNormM.includes(t))) return true;
+      }
+      return false;
     });
 
     if (filteredOnline.length > 0) {
-      // Sort so authentic original song is ranked #1
+      // Sort by stage first (exact title -> alt title -> entity -> partial -> related), then score
+      const getBestScore = (songObj) => {
+        let best = { stage: 99, score: 0 };
+        for (const qv of apiVariants) {
+          const r = scoreAndMatchSong(songObj, qv);
+          if (r.matched) {
+            const st = r.stage || 5;
+            if (st < best.stage || (st === best.stage && r.score > best.score)) {
+              best = { stage: st, score: r.score };
+            }
+          }
+        }
+        return best;
+      };
       filteredOnline.sort((a, b) => {
-        const scoreB = scoreAndMatchSong(b, query).score;
-        const scoreA = scoreAndMatchSong(a, query).score;
-        return scoreB - scoreA;
+        const ba = getBestScore(a);
+        const bb = getBestScore(b);
+        if (ba.stage !== bb.stage) return ba.stage - bb.stage;
+        return bb.score - ba.score;
       });
 
       // Cache verified results for fast instant retrieval
@@ -3516,10 +3919,8 @@ async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
         }
       }
 
-      AppState.spotifyResults = itunesSongs.length > 0 ? itunesSongs : filteredOnline.filter(s => s.source === "spotify");
-      if (AppState.spotifyResults.length === 0) {
-        AppState.spotifyResults = filteredOnline.map(s => ({ ...s, source: "spotify" }));
-      }
+      // Preserve REAL provider source metadata (do NOT mislabel JioSaavn/Deezer/MusicBrainz as Spotify!)
+      AppState.spotifyResults = filteredOnline.filter(s => s.source === "spotify");
 
       if (isParallel) {
         // AppState.jioResults ALREADY contains the authentic local matches!
@@ -3545,12 +3946,12 @@ async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
           AppState.searchResults = [...AppState.jioResults, ...newOnlineTracks];
           AppState.isSpotifyFallbackResults = false;
           AppState.queue = [...AppState.searchResults];
-          renderContent();
         }
+        renderContent();
       } else {
         // Local catalogue had no matches! Online results are the primary results
         AppState.searchResults = filteredOnline;
-        AppState.isSpotifyFallbackResults = true;
+        AppState.isSpotifyFallbackResults = filteredOnline.some(s => s.source === "spotify");
         AppState.isFetchingSpotify = false;
         AppState.queue = [...filteredOnline];
         renderContent();
@@ -3567,20 +3968,20 @@ async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
     if (err.name === "AbortError") return;
     if (requestId !== AppState.searchRequestId) return;
 
-    console.warn("[MusicHub] Spotify & online search error:", err.message);
+    console.warn("[MusicHub] Online search error:", err.message);
     AppState.isFetchingSpotify = false;
     if (!isParallel) {
       AppState.isSpotifyFallbackResults = false;
       AppState.searchResults = [];
       AppState.searchError = {
         query: query,
-        message: "Song not found in JioSaavn or Spotify."
+        message: "Online music search could not reach external servers. Check your mobile data or Wi-Fi and retry."
       };
     }
     renderContent();
   } finally {
-    if (AppState.activeSearchAbortController === abortController) {
-      AppState.activeSearchAbortController = null;
+    if (AppState.activeOnlineAbortController === abortController) {
+      AppState.activeOnlineAbortController = null;
     }
   }
 }
@@ -3590,10 +3991,10 @@ async function fetchBackendSearchResults(query, requestId) {
   if (!API_BASE || !query) return;
 
   const abortController = new AbortController();
-  AppState.activeSearchAbortController = abortController;
+  AppState.activeBackendAbortController = abortController;
 
   try {
-    const timeoutId = setTimeout(() => abortController.abort(), 4000);
+    const timeoutId = setTimeout(() => abortController.abort(), 8000);
     const url = `${API_BASE}/api/search?query=${encodeURIComponent(query)}&language=${encodeURIComponent(AppState.activeLanguage)}`;
     // Temporary diagnostic log (Step 8)
     console.log(`[MusicHub Diagnostic] Querying online backend API: ${url}`);
@@ -3650,8 +4051,8 @@ async function fetchBackendSearchResults(query, requestId) {
       renderContent();
     }
   } finally {
-    if (AppState.activeSearchAbortController === abortController) {
-      AppState.activeSearchAbortController = null;
+    if (AppState.activeBackendAbortController === abortController) {
+      AppState.activeBackendAbortController = null;
     }
   }
 }
@@ -4438,9 +4839,38 @@ function renderContent() {
       }
     };
 
+    // Separate "Did you mean..." Spelling Suggestions section (NEVER overwrites user's typed text!)
+    const suggestionsList = Array.isArray(AppState.spellingSuggestions) ? AppState.spellingSuggestions : [];
+    let spellcheckBannerHTML = "";
+    if (suggestionsList.length > 0) {
+      spellcheckBannerHTML = `
+        <div class="spelling-suggestions-section" role="region" aria-label="Similar spelling suggestions">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span class="spellcheck-badge">💡 Similar Spelling Suggestions</span>
+            <span style="color:var(--text-muted); font-size:0.84rem;">
+              Kept your search: <strong style="color:#fff;">"${escapeHTML(AppState.searchQuery)}"</strong>. Did you mean:
+            </span>
+          </div>
+          <div class="spelling-suggestions-chips">
+            ${suggestionsList.map(sug => `
+              <button type="button" class="spelling-suggestion-chip" data-suggestion="${escapeAttr(sug)}">${escapeHTML(sug)}</button>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }
+
     if (displayList.length === 0) {
-      DOM.contentContainer.innerHTML = errorBannerHTML;
+      DOM.contentContainer.innerHTML = `${spellcheckBannerHTML}${errorBannerHTML}`;
       attachRetryListener();
+      DOM.contentContainer.querySelectorAll(".spelling-suggestion-chip").forEach(chip => {
+        chip.addEventListener("click", () => {
+          const sug = chip.dataset.suggestion;
+          if (!sug) return;
+          if (DOM.searchInput) DOM.searchInput.value = sug;
+          executeSearch(sug);
+        });
+      });
       if (DOM.emptyState) {
         DOM.emptyState.style.display = "block";
         if (DOM.emptySearchQuery) DOM.emptySearchQuery.textContent = `"${escapeHTML(AppState.searchQuery)}"`;
@@ -4476,24 +4906,35 @@ function renderContent() {
       `;
     }
 
-    // Spellcheck Banner (Informs user that typo/wrong spelling was auto-corrected)
-    let spellcheckBannerHTML = "";
-    if (AppState.correctedQuery && AppState.correctedQuery.toLowerCase() !== AppState.searchQuery.toLowerCase()) {
-      spellcheckBannerHTML = `
-        <div class="search-spellcheck-banner">
-          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <span class="spellcheck-badge">✨ Auto-Corrected Spelling</span>
-            <span class="spellcheck-text">
-              Showing songs for <span class="spellcheck-highlight">"${escapeHTML(AppState.correctedQuery)}"</span>
-              <span style="opacity:0.75; font-size:0.82rem; margin-left:4px;">(searched for "${escapeHTML(AppState.searchQuery)}")</span>
-            </span>
+    // Separate Related Songs section (based on shared movie/album/composer/artist)
+    const relatedList = (Array.isArray(AppState.relatedResults) && AppState.searchSourceFilter === "all")
+      ? AppState.relatedResults.filter(rs => !visibleList.some(vs => vs.id === rs.id)).slice(0, 12)
+      : [];
+    let relatedSectionHTML = "";
+    if (relatedList.length > 0) {
+      relatedSectionHTML = `
+        <section class="music-section related-songs-section" aria-label="Related songs">
+          <div class="section-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+            <div class="section-title-wrap">
+              <span class="section-icon">✨</span>
+              <h2 class="section-title">Related Songs</h2>
+              <span class="section-badge">${relatedList.length} related tracks</span>
+            </div>
           </div>
-          <button id="spellcheckCorrectBtn" class="spellcheck-action-btn" title="Click to search original spelling instead">
-            Search "${escapeHTML(AppState.searchQuery)}" instead
-          </button>
-        </div>
+          <div class="songs-grid">
+            ${relatedList.map(s => createSongCardHTML(s)).join("")}
+          </div>
+        </section>
       `;
     }
+
+    // Subtle non-blocking syncing pill when local results appeared immediately & online APIs are still checking
+    const syncPillHTML = AppState.isFetchingSpotify ? `
+      <span class="search-sync-pill" aria-live="polite">
+        <span class="spinner" style="width:11px; height:11px; border-width:2px; border-color:rgba(56,189,248,0.25); border-top-color:#38bdf8;"></span>
+        Checking online sources...
+      </span>
+    ` : "";
 
     // World Catalogue Search Banner (Empowers user to fetch any song in the world from JioSaavn & Spotify)
     let searchWorldBannerHTML = "";
@@ -4540,6 +4981,7 @@ function renderContent() {
             <span class="section-icon">${headerIcon}</span>
             <h2 class="section-title">${headerTitle}</h2>
             <span class="section-badge">${headerBadge}</span>
+            ${syncPillHTML}
           </div>
           ${visibleList.length > 1 ? `
             <button id="downloadAllResultsBtn" class="download-all-btn" title="Download all ${totalCount} search results">
@@ -4552,10 +4994,21 @@ function renderContent() {
         </div>
         ${loadMoreHTML}
       </section>
+      ${relatedSectionHTML}
     `;
 
-    attachCardListeners(visibleList);
+    attachCardListeners([...visibleList, ...relatedList]);
     attachRetryListener();
+
+    // Attach click listeners for separate "Did you mean..." spelling suggestion chips
+    DOM.contentContainer.querySelectorAll(".spelling-suggestion-chip").forEach(chip => {
+      chip.addEventListener("click", () => {
+        const sug = chip.dataset.suggestion;
+        if (!sug) return;
+        if (DOM.searchInput) DOM.searchInput.value = sug;
+        executeSearch(sug);
+      });
+    });
 
     const dlAllResultsBtn = document.getElementById("downloadAllResultsBtn");
     if (dlAllResultsBtn) {
@@ -5968,8 +6421,133 @@ function stopSimulatedSeekbar() {
   }
 }
 
+// Centralized Robust Audio Recovery Manager
+const MAX_CONSECUTIVE_ERRORS = 3;
+
+async function handleAudioPlaybackError(song, errorEvent) {
+  if (!song) return;
+  const currentSrc = audioPlayer.src || "";
+  console.warn(`[MusicHub] Audio stream error on: "${song.title}" (${currentSrc})`, errorEvent);
+
+  song._retryStage = (song._retryStage || 0) + 1;
+  const stage = song._retryStage;
+
+  // Tier 1: Progressive CDN Bitrate Step-Down (_320 -> _160 -> _96 -> _48)
+  if (currentSrc.includes("_320.mp4")) {
+    const alt160 = currentSrc.replace("_320.mp4", "_160.mp4");
+    console.log(`[MusicHub] Tier 1: Bitrate step-down to 160kbps for "${song.title}"`);
+    audioPlayer.src = alt160;
+    const p = audioPlayer.play();
+    if (p && typeof p.catch === "function") p.catch(() => {});
+    return;
+  }
+  if (currentSrc.includes("_160.mp4")) {
+    const alt96 = currentSrc.replace("_160.mp4", "_96.mp4");
+    console.log(`[MusicHub] Tier 1b: Bitrate step-down to 96kbps for "${song.title}"`);
+    audioPlayer.src = alt96;
+    const p = audioPlayer.play();
+    if (p && typeof p.catch === "function") p.catch(() => {});
+    return;
+  }
+  if (currentSrc.includes("_96.mp4")) {
+    const alt48 = currentSrc.replace("_96.mp4", "_48.mp4");
+    console.log(`[MusicHub] Tier 1c: Bitrate step-down to 48kbps (Ultra-Light) for "${song.title}"`);
+    audioPlayer.src = alt48;
+    const p = audioPlayer.play();
+    if (p && typeof p.catch === "function") p.catch(() => {});
+    return;
+  }
+
+  // Tier 2: Check catalogue for identical canonical counterpart with valid stream
+  // Match using song title, singer, album, and language (preserve original version, no remixes/karaoke)
+  if (stage <= 2) {
+    const normTitle = normalizeSearchText(song.title);
+    const coreTitle = cleanCoreTitle(song.title);
+    const normAlbum = normalizeSearchText(song.album);
+    const altSong = AppState.masterSongs.find(s => {
+      if (s.id === song.id || !s.audio_url || !s.audio_url.includes("aac.saavncdn.com") || s.audio_url === currentSrc) return false;
+      const sNorm = normalizeSearchText(s.title);
+      const sCore = cleanCoreTitle(s.title);
+      if (sNorm === normTitle || (coreTitle && sCore === coreTitle)) {
+        if (song.is_original && !s.is_original) return false;
+        if (normAlbum && s.album && normalizeSearchText(s.album) === normAlbum) return true;
+        return true;
+      }
+      return false;
+    });
+
+    if (altSong && altSong.audio_url) {
+      console.log(`[MusicHub] Tier 2: Found verified canonical counterpart for "${song.title}": ${altSong.title} (${altSong.audio_url})`);
+      song.audio_url = altSong.audio_url;
+      song.duration = altSong.duration || song.duration;
+      song.duration_str = altSong.duration_str || song.duration_str;
+      audioPlayer.src = altSong.audio_url;
+      const p = audioPlayer.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return;
+    }
+  }
+
+  // Tier 3: Asynchronously resolve live direct stream from external verified mirror
+  if (stage <= 3) {
+    try {
+      const liveUrl = await resolveOnlineFullStream(song, true);
+      if (liveUrl && liveUrl !== currentSrc && !liveUrl.includes("apple.com") && !liveUrl.includes("preview")) {
+        console.log(`[MusicHub] Tier 3: Resolved fresh authorized stream for "${song.title}": ${liveUrl}`);
+        song.audio_url = liveUrl;
+        audioPlayer.src = liveUrl;
+        const p = audioPlayer.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+        return;
+      }
+    } catch (_) {}
+  }
+
+  // Tier 4: Fall back to authorized Spotify / Deezer / YouTube background streaming
+  if (song.spotify_id || song.source === "spotify" || song.source === "youtube" || song.source === "deezer") {
+    console.log(`[MusicHub] Tier 4: Engaging authorized streaming for "${song.title}"`);
+    playSpotifyInBackground(song);
+    return;
+  }
+
+  // Tier 5: All authorized sources genuinely exhausted for THIS track
+  console.warn(`[MusicHub] All recovery sources exhausted for "${song.title}"`);
+  audioPlayer.onerror = null;
+  AppState.isLoading = false;
+  AppState.isPlaying = false;
+  if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "▶";
+  if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "▶";
+  if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "UNAVAILABLE";
+  if (DOM.featuredSoundwave) DOM.featuredSoundwave.classList.remove("playing");
+  updatePlayingCardHighlight();
+
+  AppState.consecutivePlaybackErrors = (AppState.consecutivePlaybackErrors || 0) + 1;
+
+  // Infinite skip loop prevention: stop completely if multiple songs in queue are unreachable
+  if (AppState.consecutivePlaybackErrors >= MAX_CONSECUTIVE_ERRORS) {
+    showToast("⚠️ Playback stopped: multiple consecutive streams are unreachable. Please check your network connection.", "warning");
+    AppState.consecutivePlaybackErrors = 0;
+    AppState.isPlaylistContinuous = false;
+    return;
+  }
+
+  showToast(`⚠️ "${song.title}" stream is currently unavailable from authorized servers.`, "warning");
+
+  // ONLY advance to next track if in continuous playlist mode (NOT on a single manual user click)
+  if (AppState.isPlaylistContinuous && AppState.queue && AppState.queue.length > 1) {
+    setTimeout(() => {
+      if (!AppState.isPlaying) {
+        playNextSong(true);
+      }
+    }, 2000);
+  }
+}
+
 function playSong(song, preserveQueue = false) {
   if (!song) return;
+
+  AppState.isPlaylistContinuous = Boolean(preserveQueue);
+  song._retryStage = 0;
 
   AppState.currentSong = song;
 
@@ -6069,67 +6647,8 @@ function playSong(song, preserveQueue = false) {
   updatePlayingCardHighlight();
 
   // Resilient multi-tier error fallback: Automatically tries the next available source if one fails
-  let fallbackRetryStage = 0;
-  audioPlayer.onerror = async () => {
-    fallbackRetryStage++;
-    const currentSrc = audioPlayer.src || "";
-    console.warn(`[MusicHub] Audio stream error on: ${currentSrc} (tier ${fallbackRetryStage})`);
-
-    // Tier 1: Progressive CDN Bitrate Step-Down (_320 -> _160) - retry once on same CDN
-    if (fallbackRetryStage === 1 && currentSrc.includes("_320.mp4")) {
-      const alt160 = currentSrc.replace("_320.mp4", "_160.mp4");
-      console.log("[MusicHub] Tier 1: Retrying at 160kbps:", alt160);
-      audioPlayer.src = alt160;
-      audioPlayer.play().catch(() => {});
-      return;
-    }
-
-    // Tier 2: Check catalogue for identical canonical counterpart with valid stream
-    if (fallbackRetryStage <= 2) {
-      const altSong = AppState.masterSongs.find(s =>
-        s.id !== song.id &&
-        s.title.toLowerCase().trim() === song.title.toLowerCase().trim() &&
-        s.audio_url &&
-        s.audio_url.includes("aac.saavncdn.com") &&
-        s.audio_url !== currentSrc
-      );
-      if (altSong && altSong.audio_url) {
-        console.log(`[MusicHub] Tier 2: Retrying with catalogue counterpart: ${altSong.title}`);
-        audioPlayer.src = altSong.audio_url;
-        audioPlayer.play().catch(() => {});
-        return;
-      }
-    }
-
-    // Tier 3: Asynchronously resolve live direct stream from external mirror with forceResolve
-    if (fallbackRetryStage <= 3) {
-      try {
-        const liveUrl = await resolveOnlineFullStream(song, true);
-        if (liveUrl && liveUrl !== currentSrc && !liveUrl.includes("apple.com") && !liveUrl.includes("preview")) {
-          console.log(`[MusicHub] Tier 3: Retrying with freshly resolved stream for: ${song.title}`);
-          audioPlayer.src = liveUrl;
-          audioPlayer.play().catch(() => {});
-          return;
-        }
-      } catch (_) {}
-    }
-
-    // Tier 4: Fall back to Spotify background player if track exists
-    if (song.spotify_id || song.source === "spotify" || song.source === "youtube") {
-      playSpotifyInBackground(AppState.currentSong || song);
-      return;
-    }
-
-    // Tier 5: All authorized sources genuinely exhausted - stop loading, reset UI & notify user
-    audioPlayer.onerror = null;
-    AppState.isLoading = false;
-    AppState.isPlaying = false;
-    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "▶";
-    if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "▶";
-    if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "UNAVAILABLE";
-    if (DOM.featuredSoundwave) DOM.featuredSoundwave.classList.remove("playing");
-    updatePlayingCardHighlight();
-    showToast(`⚠️ "${song.title}" is currently unavailable from streaming servers. Please try another song.`, "warning");
+  audioPlayer.onerror = (e) => {
+    handleAudioPlaybackError(song, e);
   };
 
   // Immediate upgrade of any 30s preview snippet before assigning src
@@ -6173,14 +6692,28 @@ function playSong(song, preserveQueue = false) {
   const playPromise = (typeof audioPlayer.play === "function") ? audioPlayer.play() : undefined;
   if (playPromise !== undefined) {
     playPromise.then(() => {
+      AppState.consecutivePlaybackErrors = 0;
       AppState.isLoading = false;
       AppState.isPlaying = true;
       if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏸";
+      if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "⏸";
+      if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "NOW PLAYING";
+      if (DOM.featuredSoundwave) DOM.featuredSoundwave.classList.add("playing");
       updatePlayingCardHighlight();
       renderPlaylistDrawer();
     }).catch(err => {
-      console.warn("Mobile playback notice, engaging background Spotify fallback:", err.message);
-      playSpotifyInBackground(AppState.currentSong);
+      if (err && err.name === "NotAllowedError") {
+        console.warn("[MusicHub] Browser Autoplay restriction: user interaction required.", err.message);
+        AppState.isLoading = false;
+        AppState.isPlaying = false;
+        if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "▶";
+        if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "▶";
+        if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "READY TO PLAY";
+        if (DOM.featuredSoundwave) DOM.featuredSoundwave.classList.remove("playing");
+      } else {
+        console.warn("[MusicHub] Audio playback failure:", (err && err.message) || err);
+        handleAudioPlaybackError(song, err);
+      }
     });
   }
 }
@@ -6247,7 +6780,10 @@ function togglePlayPause() {
   }
 }
 
-function playNextSong() {
+function playNextSong(isAutoAdvance = false) {
+  if (!isAutoAdvance) {
+    AppState.consecutivePlaybackErrors = 0;
+  }
   // If playing a song in favourites (or in favourites context), Next MUST play next favourite song
   const isCurrentSongFav = AppState.currentSong && AppState.favourites.includes(AppState.currentSong.id);
   const isInFavContext = AppState.isPlayingFavourites || AppState.activeSection === "favourites" || (isCurrentSongFav && !AppState.searchQuery);
@@ -7897,29 +8433,75 @@ function initSearchSuggestions() {
   const box = document.getElementById("searchSuggestionsBox");
   if (!input || !box) return;
 
-  let debounceTimer = null;
   let selectedIndex = -1;
 
-  input.addEventListener("input", (e) => {
-    clearTimeout(debounceTimer);
-    const q = (e.target.value || "").trim();
+  const renderSuggestionsForQuery = (rawQ) => {
+    const q = (rawQ || "").trim();
+    selectedIndex = -1;
+
+    // When input is empty, show recent search history if available
     if (q.length < 2) {
+      const history = Array.isArray(AppState.searchHistory) ? AppState.searchHistory.slice(0, 6) : [];
+      if (q.length === 0 && history.length > 0) {
+        box.innerHTML = `
+          <div class="suggestion-section-label">
+            <span>Recent Searches</span>
+            <button type="button" class="suggestion-history-clear" id="clearSearchHistoryBtn">Clear</button>
+          </div>
+          ${history.map((h, i) => `
+            <div class="suggestion-item suggestion-history-item" role="option" data-history="${escapeAttr(h)}" data-index="${i}">
+              <span style="font-size:1rem; opacity:0.8;">🕒</span>
+              <div class="suggestion-meta">
+                <div class="suggestion-title">${escapeHTML(h)}</div>
+              </div>
+              <span class="suggestion-badge">History</span>
+            </div>
+          `).join("")}
+        `;
+        box.style.display = "block";
+        const clearBtn = document.getElementById("clearSearchHistoryBtn");
+        if (clearBtn) {
+          clearBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            AppState.searchHistory = [];
+            safeSetStorage("pranesh_hub_search_history", []);
+            box.style.display = "none";
+            box.innerHTML = "";
+          });
+        }
+        box.querySelectorAll(".suggestion-history-item").forEach(item => {
+          item.addEventListener("click", () => {
+            const hQuery = item.dataset.history;
+            if (!hQuery) return;
+            input.value = hQuery;
+            box.style.display = "none";
+            executeSearch(hQuery);
+            if (typeof window !== "undefined" && typeof window._scrollToSearchResults === "function") {
+              window._scrollToSearchResults();
+            }
+          });
+        });
+        return;
+      }
       box.style.display = "none";
       box.innerHTML = "";
-      selectedIndex = -1;
       return;
     }
 
-    debounceTimer = setTimeout(() => {
-      const matches = searchMasterSongs(q).slice(0, 6);
-      if (matches.length === 0) {
-        box.style.display = "none";
-        box.innerHTML = "";
-        return;
-      }
+    const detailed = searchMasterSongsDetailed(q);
+    const matches = detailed.exactMatches.slice(0, 6);
+    const suggestions = detailed.suggestions || [];
 
-      box.innerHTML = matches.map((song, i) => `
-        <div class="suggestion-item" data-id="${escapeAttr(song.id)}" data-index="${i}">
+    if (matches.length === 0 && suggestions.length === 0) {
+      box.style.display = "none";
+      box.innerHTML = "";
+      return;
+    }
+
+    let html = "";
+    if (matches.length > 0) {
+      html += matches.map((song, i) => `
+        <div class="suggestion-item" role="option" data-id="${escapeAttr(song.id)}" data-index="${i}">
           <img class="suggestion-thumb" src="${escapeAttr(song.cover_url || 'static/images/only_friends_theme.svg')}" alt="Thumb" loading="lazy" />
           <div class="suggestion-meta">
             <div class="suggestion-title">${escapeHTML(song.title)}</div>
@@ -7928,21 +8510,59 @@ function initSearchSuggestions() {
           <span class="suggestion-badge">${escapeHTML(song.language || "Tamil")}</span>
         </div>
       `).join("");
+    }
+    if (suggestions.length > 0) {
+      html += `<div class="suggestion-section-label"><span>Did you mean?</span></div>`;
+      html += suggestions.map((sug, idx) => `
+        <div class="suggestion-item suggestion-spelling-item" role="option" data-suggestion="${escapeAttr(sug)}" data-index="${matches.length + idx}">
+          <span style="font-size:1rem;">💡</span>
+          <div class="suggestion-meta">
+            <div class="suggestion-title">${escapeHTML(sug)}</div>
+          </div>
+          <span class="suggestion-badge">Suggestion</span>
+        </div>
+      `).join("");
+    }
 
-      box.style.display = "block";
-      selectedIndex = -1;
+    box.innerHTML = html;
+    box.style.display = "block";
 
-      box.querySelectorAll(".suggestion-item").forEach(item => {
-        item.addEventListener("click", () => {
-          const songId = item.dataset.id;
-          const song = AppState.masterSongs.find(s => s.id === songId);
-          if (song) {
-            box.style.display = "none";
-            playSong(song);
+    box.querySelectorAll(".suggestion-item").forEach(item => {
+      item.addEventListener("click", () => {
+        if (item.dataset.suggestion) {
+          const sug = item.dataset.suggestion;
+          input.value = sug;
+          box.style.display = "none";
+          executeSearch(sug);
+          if (typeof window !== "undefined" && typeof window._saveSearchHistory === "function") {
+            window._saveSearchHistory(sug);
           }
-        });
+          if (typeof window !== "undefined" && typeof window._scrollToSearchResults === "function") {
+            window._scrollToSearchResults();
+          }
+          return;
+        }
+        const songId = item.dataset.id;
+        const song = AppState.masterSongs.find(s => s.id === songId);
+        if (song) {
+          box.style.display = "none";
+          playSong(song);
+        }
       });
-    }, 180);
+    });
+  };
+
+  // Single coordinated debounced search entry point (avoids duplicate input listeners on mobile!)
+  if (typeof window !== "undefined") {
+    window._renderSearchSuggestions = renderSuggestionsForQuery;
+  }
+
+  input.addEventListener("focus", () => {
+    if (!input.value || !input.value.trim()) {
+      renderSuggestionsForQuery("");
+    } else if (box.innerHTML.trim()) {
+      box.style.display = "block";
+    }
   });
 
   input.addEventListener("keydown", (e) => {
@@ -7975,7 +8595,7 @@ function initSearchSuggestions() {
   }
 
   document.addEventListener("click", (e) => {
-    if (!e.target.closest(".search-container")) {
+    if (!e.target.closest || !e.target.closest(".search-container")) {
       box.style.display = "none";
     }
   });
@@ -8058,23 +8678,18 @@ function initVoiceSearch() {
         const transcript = event.results[0][0].transcript.trim();
         if (!transcript) return;
 
-        let queryToSearch = transcript;
-        if (containsTamilScript(transcript)) {
-          const transliterated = transliterateTamilToEnglish(transcript);
-          if (transliterated) queryToSearch = transliterated;
-        }
-
+        // Preserve the EXACT spoken transcript; internal search handles Tamil transliteration automatically!
         if (DOM.searchInput) {
           DOM.searchInput.value = transcript;
         }
-
-        executeSearch(queryToSearch);
-
-        if (containsTamilScript(transcript)) {
-          showToast(`🎙️ Spoken: "${transcript}" → Searched: "${queryToSearch}"`, "success");
-        } else {
-          showToast(`🎙️ Voice Searched: "${transcript}"`, "success");
+        if (typeof window !== "undefined" && typeof window._saveSearchHistory === "function") {
+          window._saveSearchHistory(transcript);
         }
+        executeSearch(transcript);
+        if (typeof window !== "undefined" && typeof window._scrollToSearchResults === "function") {
+          window._scrollToSearchResults();
+        }
+        showToast(`🎙️ Voice Searched: "${transcript}"`, "success");
       };
 
       recognition.onerror = (event) => {

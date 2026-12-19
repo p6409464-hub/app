@@ -111,7 +111,7 @@ body {
 .navbar {
   position: sticky;
   top: 0;
-  z-index: 100;
+  z-index: 1100;
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   background: rgba(10, 8, 24, 0.85);
@@ -433,7 +433,7 @@ body {
   position: -webkit-sticky;
   position: sticky;
   top: var(--navbar-height, 74px);
-  z-index: 950;
+  z-index: 850;
   max-width: 1200px;
   margin: 14px auto 20px;
   padding: 0 20px;
@@ -5170,4 +5170,288 @@ body {
   white-space: pre-wrap;
   max-height: 150px;
   overflow-y: auto;
+}
+
+/* ==========================================================================
+   Smart Search Form, Clickable Search Button, Suggestions & Mobile Fix
+   ========================================================================== */
+.search-form {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+.search-submit-btn {
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(168, 85, 247, 0.22);
+  color: #e9d5ff;
+  font-size: 0.95rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  z-index: 3;
+  transition: background 0.2s ease, transform 0.15s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.search-submit-btn:hover,
+.search-submit-btn:focus-visible {
+  background: rgba(168, 85, 247, 0.45);
+  color: #fff;
+  outline: none;
+}
+
+.search-submit-btn:active {
+  transform: translateY(-50%) scale(0.92);
+}
+
+.search-input {
+  padding-left: 46px !important;
+  padding-right: 112px !important;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.search-input::-webkit-search-decoration,
+.search-input::-webkit-search-cancel-button,
+.search-input::-webkit-search-results-button,
+.search-input::-webkit-search-results-decoration {
+  display: none;
+  -webkit-appearance: none;
+}
+
+.search-suggestions-box {
+  z-index: 1200;
+  max-height: min(380px, 55vh);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+.suggestion-section-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #c084fc;
+  padding: 6px 10px 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.suggestion-history-clear {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+
+.suggestion-history-clear:hover {
+  color: #fff;
+}
+
+.suggestion-item {
+  min-height: 44px;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Match Stage Badge & Separate Sections */
+.search-stage-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 14px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.search-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: rgba(168, 85, 247, 0.14);
+  border: 1px solid rgba(168, 85, 247, 0.3);
+  color: #e9d5ff;
+  font-weight: 600;
+  font-size: 0.76rem;
+}
+
+.spelling-suggestions-section {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.12) 0%, rgba(168, 85, 247, 0.12) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 14px;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+}
+
+.spelling-suggestions-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.spelling-suggestion-chip {
+  background: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  color: #e0f2fe;
+  font-size: 0.84rem;
+  font-weight: 700;
+  padding: 6px 14px;
+  border-radius: 9999px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: all 0.2s ease;
+}
+
+.spelling-suggestion-chip:hover {
+  background: rgba(56, 189, 248, 0.35);
+  color: #fff;
+  transform: translateY(-1px);
+}
+
+.related-songs-section {
+  margin-top: 28px;
+  padding-top: 20px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.search-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  padding: 4px 10px;
+  border-radius: 9999px;
+}
+
+/* Complete Mobile & Android Chrome Search Compatibility */
+@media (max-width: 768px) {
+  .hide-mobile {
+    display: none !important;
+  }
+
+  .navbar {
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    gap: 8px;
+    z-index: 1100;
+  }
+
+  .brand {
+    flex: 0 1 auto;
+  }
+
+  .brand-logo-full {
+    height: 36px;
+    max-width: 140px;
+  }
+
+  .navbar-right {
+    width: 100%;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .search-container {
+    order: 2;
+    flex: 1 0 100%;
+    width: 100%;
+    max-width: 100%;
+    margin-top: 2px;
+  }
+
+  .import-center-nav-btn,
+  .theme-toggle-btn {
+    order: 1;
+    padding: 7px 12px;
+    min-height: 38px;
+    font-size: 0.82rem;
+  }
+
+  .search-input {
+    font-size: 16px !important; /* Prevents Android/iOS auto-zoom on focus */
+    min-height: 44px;
+    padding: 10px 98px 10px 46px !important;
+  }
+
+  .search-submit-btn {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    left: 5px;
+  }
+
+  .search-input-actions {
+    right: 6px;
+    gap: 2px;
+  }
+
+  .voice-lang-pill {
+    padding: 4px 7px;
+    font-size: 0.68rem;
+    min-height: 30px;
+  }
+
+  .voice-search-btn,
+  .clear-search-btn {
+    min-width: 32px;
+    min-height: 32px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: manipulation;
+  }
+
+  .search-suggestions-box {
+    max-height: 50vh;
+    z-index: 1200;
+  }
+
+  /* Keep sticky player BELOW navbar & suggestions and compact on phones */
+  .featured-player-section {
+    z-index: 800;
+    top: auto;
+    position: relative;
+  }
+}
+
+@media (max-width: 420px) {
+  .search-input {
+    padding: 10px 92px 10px 44px !important;
+  }
+  .voice-lang-pill {
+    padding: 3px 6px;
+    font-size: 0.64rem;
+  }
 }

@@ -490,72 +490,133 @@ def bounded_levenshtein_py(a, b, max_dist):
     return prev[lb]
 
 
-def match_song_typo_py(song, query):
-    if not query:
-        return True
-    q_norm = re.sub(r"[^a-z0-9\s]", " ", str(query).lower()).strip()
-    corpus = f"{song.get('title', '')} {song.get('artist', '')} {song.get('album', '')} {' '.join(song.get('tags', []))}".lower()
-    corpus_norm = re.sub(r"[^a-z0-9\s]", " ", corpus).strip()
-    
-    # Era query handling (80s, 90s, 2k, now movies and songs)
-    is_80s = bool(re.search(r"\b(80s|eighties|80's|1980s|1980)\b", q_norm, re.I))
-    is_90s = bool(re.search(r"\b(90s|nineties|90's|1990s|1990)\b", q_norm, re.I))
-    is_2k = bool(re.search(r"\b(2k|2000s|2000|twothousand|2ks)\b", q_norm, re.I))
-    is_now = bool(re.search(r"\b(now|latest|current|new|2010s|2020s|2024|2025|2026)\b", q_norm, re.I))
-    req_era = "80s" if is_80s else ("90s" if is_90s else ("2k" if is_2k else ("now" if is_now else None)))
+def normalize_multilingual_py(text):
+    """Preserve Unicode Indian & international scripts (Tamil, Hindi, Telugu, Malayalam, Kannada, etc.)."""
+    if not text:
+        return ""
+    s = str(text).lower().strip()
+    s = re.sub(r"[\'’`\"“”«».,!?;:()\[\]{}\-_/\\|@#$%^&*~+=]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
+
+def score_song_stage_py(song, query):
+    """
+    Multi-stage relevance scorer preserving exact user query:
+      1 = exact_title
+      2 = exact_alt_title / exact tag
+      3 = exact_entity (artist / singer / composer / movie / album)
+      4 = relevant_title (prefix / word / compact)
+      5 = related (lyrics / partial / phonetic)
+    Returns (matched, stage, score).
+    """
+    if not query:
+        return (True, 5, 0)
+
+    q_multi = normalize_multilingual_py(query)
+    q_ascii = re.sub(r"[^a-z0-9\s]", " ", str(query).lower()).strip()
+    q_compact = re.sub(r"\s+", "", q_multi)
+    has_non_latin = bool(re.search(r"[^\x00-\x7f]", str(query)))
+
+    title_raw = song.get("title", "") or ""
+    artist_raw = song.get("artist", "") or ""
+    composer_raw = song.get("composer", "") or ""
+    album_raw = song.get("album", "") or ""
+    movie_raw = song.get("movie", "") or ""
+    lyrics_raw = song.get("lyrics_snippet", "") or song.get("lyrics", "") or ""
+    alt_titles = song.get("alt_titles", []) or []
+    tags = [str(t).lower().strip() for t in (song.get("tags", []) or [])]
+
+    t_multi = normalize_multilingual_py(title_raw)
+    a_multi = normalize_multilingual_py(artist_raw)
+    c_multi = normalize_multilingual_py(composer_raw)
+    alb_multi = normalize_multilingual_py(album_raw)
+    mov_multi = normalize_multilingual_py(movie_raw)
+    lyr_multi = normalize_multilingual_py(lyrics_raw)
+    t_compact = re.sub(r"\s+", "", t_multi)
+
+    # Era / generic filtering compatibility
     noise_reg = r"\b(movice|movies|movie|movi|moive|movei|films|film|flims|flim|filam|padangal|padam|cinema|cinemas|theatre|theatres|soundtracks|soundtrack|ost|albums|album|songs|song|sngs|sng|paatu|paattu|pattu|geetham|mp3|tracks|track|audios|audio|full|original|hits|hit|classics|classic|evergreen|golden|blockbusters|blockbuster|popular)\b"
-    clean_q = re.sub(noise_reg, " ", q_norm, flags=re.I)
+    clean_q = re.sub(noise_reg, " ", q_ascii, flags=re.I)
     clean_q = re.sub(r"\s+", " ", clean_q).strip()
 
+    is_80s = bool(re.search(r"\b(80s|eighties|80's|1980s|1980)\b", q_ascii, re.I))
+    is_90s = bool(re.search(r"\b(90s|nineties|90's|1990s|1990)\b", q_ascii, re.I))
+    is_2k = bool(re.search(r"\b(2k|2000s|2000|twothousand|2ks)\b", q_ascii, re.I))
+    is_now = bool(re.search(r"\b(now|latest|current|new|2010s|2020s|2024|2025|2026)\b", q_ascii, re.I))
+    req_era = "80s" if is_80s else ("90s" if is_90s else ("2k" if is_2k else ("now" if is_now else None)))
     era_words = r"\b(80s|eighties|80's|1980s|1980|90s|nineties|90's|1990s|1990|2k|2000s|2000|twothousand|2ks|now|latest|current|new|2010s|2020s|2024|2025|2026)\b"
     remaining = re.sub(era_words, " ", clean_q, flags=re.I).strip()
-    if req_era and not remaining:
-        return song.get("era") == req_era
+    if req_era and not remaining and not has_non_latin:
+        return (song.get("era") == req_era, 3, 6000)
 
-    # 1. Exact phrase / substring
-    if q_norm in corpus_norm or "".join(q_norm.split()) in "".join(corpus_norm.split()):
-        return True
-    if clean_q and (clean_q in corpus_norm or "".join(clean_q.split()) in "".join(corpus_norm.split())):
-        return True
-    
-    # 2. Phonetic match
-    p_q = to_phonetic_py(query)
-    p_clean_q = to_phonetic_py(clean_q) if clean_q else ""
-    p_corpus = to_phonetic_py(corpus)
-    if p_q and len(p_q) >= 3 and p_q in p_corpus:
-        return True
-    if p_clean_q and len(p_clean_q) >= 3 and p_clean_q in p_corpus:
-        return True
-        
-    # 3. Token-by-token typo tolerance
-    token_src = clean_q if clean_q else q_norm
-    tokens = [t for t in token_src.split() if t]
-    words = [w for w in corpus_norm.split() if len(w) >= 2]
-    p_words = [to_phonetic_py(w) for w in words]
-    
-    for token in tokens:
-        if token in corpus_norm:
-            continue
-        token_found = False
-        t_len = len(token)
-        max_d = 2 if t_len >= 6 else 1
-        p_t = to_phonetic_py(token)
-        
-        for idx, w in enumerate(words):
-            if len(w) > t_len and w.startswith(token) and (len(w) - t_len <= 3):
-                token_found = True
-                break
-            if abs(len(w) - t_len) <= max_d and bounded_levenshtein_py(token, w, max_d) <= max_d:
-                token_found = True
-                break
-            if p_t and len(p_t) >= 3 and p_words[idx]:
-                if p_t == p_words[idx] or bounded_levenshtein_py(p_t, p_words[idx], 1) <= 1:
-                    token_found = True
-                    break
-        if not token_found:
-            return False
-    return True
+    # Stage 1: Exact song title match (Latin or Unicode!)
+    if q_multi and (t_multi == q_multi or (q_compact and len(q_compact) >= 4 and t_compact == q_compact)):
+        return (True, 1, 100000)
+    if clean_q and t_multi == clean_q:
+        return (True, 1, 98000)
+
+    # Stage 2: Exact alternate title / alias / tag match
+    for at in alt_titles:
+        at_m = normalize_multilingual_py(at)
+        if at_m and (at_m == q_multi or (q_compact and re.sub(r"\s+", "", at_m) == q_compact)):
+            return (True, 2, 85000)
+    if q_multi in tags or (clean_q and clean_q in tags):
+        return (True, 2, 82000)
+
+    # Stage 3: Exact artist, singer, composer, movie, or album match
+    if q_multi and (alb_multi == q_multi or mov_multi == q_multi or a_multi == q_multi or c_multi == q_multi):
+        return (True, 3, 72000)
+    if clean_q and (alb_multi == clean_q or mov_multi == clean_q or a_multi == clean_q or c_multi == clean_q):
+        return (True, 3, 70000)
+    if q_multi and len(q_multi) >= 3 and (q_multi in a_multi or q_multi in c_multi or q_multi in alb_multi or q_multi in mov_multi):
+        return (True, 3, 65000)
+
+    # Stage 4: Relevant title prefix / substring / compact match (supports Unicode directly!)
+    if q_multi and len(q_multi) >= 2 and q_multi in t_multi:
+        return (True, 4, 58000 if t_multi.startswith(q_multi) else 52000)
+    if clean_q and len(clean_q) >= 2 and clean_q in t_multi:
+        return (True, 4, 55000 if t_multi.startswith(clean_q) else 50000)
+    if q_compact and len(q_compact) >= 4 and q_compact in t_compact:
+        return (True, 4, 48000)
+
+    # Stage 5: Related lyrics metadata / phonetic / bounded token match
+    if q_multi and len(q_multi) >= 4 and q_multi in lyr_multi:
+        return (True, 5, 35000)
+
+    if not has_non_latin and q_ascii:
+        corpus = f"{title_raw} {artist_raw} {composer_raw} {album_raw} {movie_raw} {lyrics_raw} {' '.join(tags)}".lower()
+        corpus_norm = re.sub(r"[^a-z0-9\s]", " ", corpus).strip()
+        p_q = to_phonetic_py(query)
+        p_clean_q = to_phonetic_py(clean_q) if clean_q else ""
+        p_corpus = to_phonetic_py(corpus)
+        if p_q and len(p_q) >= 4 and p_q in p_corpus:
+            return (True, 5, 22000)
+        if p_clean_q and len(p_clean_q) >= 4 and p_clean_q in p_corpus:
+            return (True, 5, 20000)
+
+        token_src = clean_q if clean_q else q_ascii
+        tokens = [t for t in token_src.split() if len(t) >= 2]
+        if tokens:
+            words = [w for w in corpus_norm.split() if len(w) >= 2]
+            matched_tokens = 0
+            for token in tokens:
+                if token in corpus_norm:
+                    matched_tokens += 1
+                    continue
+                t_len = len(token)
+                max_d = 1 if t_len <= 6 else 2
+                for w in words:
+                    if abs(len(w) - t_len) <= max_d and bounded_levenshtein_py(token, w, max_d) <= max_d:
+                        matched_tokens += 1
+                        break
+            if matched_tokens == len(tokens):
+                return (True, 5, 18000)
+    return (False, 99, 0)
+
+
+def match_song_typo_py(song, query):
+    matched, _, _ = score_song_stage_py(song, query)
+    return matched
 
 
 @app.route("/")
@@ -639,12 +700,16 @@ def decrypt_saavn_url(encrypted_url):
 
 
 def search_jiosaavn(query, language="all"):
-    """Search official JioSaavn catalogue for songs across languages."""
-    clean_q = correct_search_query_py(query) or query
+    """Search official JioSaavn catalogue preserving exact user query first."""
+    original_q = (query or "").strip()
     noise_reg = r"\b(movice|movies|movie|movi|moive|movei|films|film|flims|flim|filam|padangal|padam|cinema|cinemas|theatre|theatres|soundtracks|soundtrack|ost|albums|album|songs|song|sngs|sng|paatu|paattu|pattu|geetham|mp3|tracks|track|audios|audio|full|original)\b"
-    stripped_q = re.sub(noise_reg, " ", clean_q, flags=re.IGNORECASE)
-    stripped_q = re.sub(r"\s+", " ", stripped_q).strip()
-    target_q = stripped_q if stripped_q else clean_q
+    has_non_latin = bool(re.search(r"[^\x00-\x7f]", original_q))
+    if has_non_latin:
+        target_q = original_q
+    else:
+        stripped_q = re.sub(noise_reg, " ", original_q, flags=re.IGNORECASE)
+        stripped_q = re.sub(r"\s+", " ", stripped_q).strip()
+        target_q = stripped_q if stripped_q else original_q
 
     search_q = target_q
     if language != "all" and language.lower() not in target_q.lower():
@@ -721,15 +786,10 @@ def search_jiosaavn(query, language="all"):
             stream_url_cache[song_id] = audio_url
             songs.append(song_obj)
 
-        if not songs:
-            clean_q = correct_search_query_py(query)
-            if clean_q and clean_q.lower() != query.lower():
-                return search_jiosaavn(clean_q, language)
-
         return songs
     except Exception as e:
         print("JioSaavn search error:", e)
-        return []
+        raise
 
 
 def resolve_full_audio_stream(query):
@@ -762,13 +822,13 @@ def search_spotify_fallback(query, language="all"):
     full metadata, playable audio, and download support without user needing to know.
     """
     try:
-        clean_q = correct_search_query_py(query) or query
+        clean_q = (query or "").strip()
         search_q = clean_q
         if language != "all" and language.lower() not in clean_q.lower():
             search_q = f"{clean_q} {language}"
         url = f"https://itunes.apple.com/search?term={urllib.parse.quote(search_q)}&entity=song&limit=15"
         headers = {"User-Agent": "Mozilla/5.0"}
-        res = requests.get(url, headers=headers, timeout=6)
+        res = requests.get(url, headers=headers, timeout=10)
         if res.status_code == 200:
             data = res.json()
             results = data.get("results", [])
@@ -828,30 +888,66 @@ def search_songs():
         lang = request.args.get("language", "all").strip().lower()
 
     if not query:
-        return jsonify({"status": "success", "count": 0, "songs": []})
+        return jsonify({
+            "status": "success",
+            "original_query": "",
+            "count": 0,
+            "songs": [],
+            "related_songs": [],
+            "suggestions": [],
+            "warnings": []
+        })
 
-    # 1. Check built-in curated songs with typo tolerance & phonetic matching
-    matched_builtin = [s for s in SONGS_CATALOGUE if match_song_typo_py(s, query)]
+    warnings = []
+    # 1. Multi-stage search over built-in curated songs using EXACT user query
+    scored_builtin = []
+    for s in SONGS_CATALOGUE:
+        matched, stage, score = score_song_stage_py(s, query)
+        if matched:
+            scored_builtin.append((stage, -score, s))
+    scored_builtin.sort(key=lambda x: (x[0], x[1]))
+    matched_builtin = [item[2] for item in scored_builtin]
 
-    # 2. Search JioSaavn for full-length high-quality 320kbps songs
-    online_songs = search_jiosaavn(query, lang)
+    # 2. Search JioSaavn using exact user query first (never fabricates results!)
+    online_songs = []
+    try:
+        online_songs = search_jiosaavn(query, lang)
+    except Exception as exc:
+        warnings.append(f"JioSaavn lookup failed: {exc}")
 
-    # 3. If no songs found on JioSaavn, automatically fall back to Spotify/online in background
+    # 3. Fallback search only if zero direct results (also preserves exact query)
     if len(matched_builtin) == 0 and len(online_songs) == 0:
-        online_songs = search_spotify_fallback(query, lang)
+        try:
+            online_songs = search_spotify_fallback(query, lang)
+        except Exception as exc:
+            warnings.append(f"Secondary lookup failed: {exc}")
 
-    # Deduplicate
+    # Score & sort combined unique songs by stage then relevance
     seen_ids = set()
-    unique_songs = []
+    scored_unique = []
     for s in matched_builtin + online_songs:
-        if s["id"] not in seen_ids:
-            seen_ids.add(s["id"])
-            unique_songs.append(s)
+        if s["id"] in seen_ids:
+            continue
+        seen_ids.add(s["id"])
+        matched, stage, score = score_song_stage_py(s, query)
+        scored_unique.append((stage if matched else 5, -score, s))
+    scored_unique.sort(key=lambda x: (x[0], x[1]))
+    unique_songs = [item[2] for item in scored_unique]
+
+    # Separate suggestions ONLY (never overwrites original_query)
+    alt_suggestion = correct_search_query_py(query)
+    suggestions = []
+    if alt_suggestion and alt_suggestion.strip().lower() != query.lower():
+        suggestions.append(alt_suggestion.strip())
 
     return jsonify({
         "status": "success",
+        "original_query": query,
         "count": len(unique_songs),
-        "songs": unique_songs
+        "songs": unique_songs,
+        "related_songs": unique_songs[12:24] if len(unique_songs) > 12 else [],
+        "suggestions": suggestions,
+        "warnings": warnings
     })
 
 

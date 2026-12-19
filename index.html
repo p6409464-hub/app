@@ -7,7 +7,7 @@
   <title>Pranesh Music Hub - Modern Dark Music Experience</title>
   <meta name="description" content="Stream and directly download Tamil, Telugu, Hindi, Malayalam, Kannada, English and global hits in an ad-free ultra-modern dark theme." />
   <link rel="icon" type="image/png" href="static/images/pmh_logo_transparent.png" />
-  <link rel="stylesheet" href="static/css/style.css?v=4.2.0" />
+  <link rel="stylesheet" href="static/css/style.css?v=4.3.0" />
   <!-- Google Fonts: Inter -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -35,23 +35,30 @@
     <!-- Search Bar & Nav Actions -->
     <div class="navbar-right">
       <div class="search-container">
-        <div class="search-input-wrapper">
-          <span class="search-icon">🔍</span>
-          <input 
-            type="text" 
-            id="searchInput" 
-            class="search-input" 
-            placeholder="Search songs, movie, artist, or type 'all songs'..." 
-            autocomplete="off" 
-            spellcheck="false"
-          />
-          <div class="search-input-actions">
-            <button id="voiceLangToggleBtn" class="voice-lang-pill" type="button" title="Switch Voice Search Language (Tamil ta-IN / English en-IN)">தமிழ்</button>
-            <button id="voiceSearchBtn" class="voice-search-btn" type="button" title="Voice Search (Tamil / English)">🎙️</button>
-            <button id="clearSearchBtn" class="clear-search-btn" type="button" title="Clear search">✕</button>
+        <form id="searchForm" class="search-form" role="search" action="javascript:void(0);" novalidate>
+          <div class="search-input-wrapper">
+            <button id="searchSubmitBtn" class="search-submit-btn" type="submit" title="Search songs" aria-label="Search songs">🔍</button>
+            <input 
+              type="search" 
+              id="searchInput" 
+              class="search-input" 
+              placeholder="Search songs, movie, artist, Tamil / English..." 
+              autocomplete="off" 
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              enterkeyhint="search"
+              inputmode="search"
+              aria-label="Search songs, movie, artist, or language"
+            />
+            <div class="search-input-actions">
+              <button id="voiceLangToggleBtn" class="voice-lang-pill" type="button" title="Switch Voice Search Language (Tamil ta-IN / English en-IN)">தமிழ்</button>
+              <button id="voiceSearchBtn" class="voice-search-btn" type="button" title="Voice Search (Tamil / English)" aria-label="Voice Search">🎙️</button>
+              <button id="clearSearchBtn" class="clear-search-btn" type="button" title="Clear search" aria-label="Clear search">✕</button>
+            </div>
           </div>
-        </div>
-        <div id="searchSuggestionsBox" class="search-suggestions-box" style="display: none;"></div>
+        </form>
+        <div id="searchSuggestionsBox" class="search-suggestions-box" style="display: none;" role="listbox" aria-label="Search suggestions"></div>
       </div>
 
       <button id="openImportCenterBtn" class="btn btn-pill import-center-nav-btn" title="Open Multi-Source Indian Music Import Center">
@@ -1133,10 +1140,10 @@
   <input type="file" id="favImportInput" accept=".json" style="display: none;" />
 
   <!-- JavaScript Application Logic -->
-  <script src="static/js/db.js?v=4.2.0"></script>
-  <script src="static/js/import_engine.js?v=4.2.0"></script>
-  <script src="static/js/indian_massive_catalogue.js?v=4.2.0"></script>
-  <script src="static/js/songs_data.js?v=4.2.0"></script>
-  <script src="static/js/app.js?v=4.2.0"></script>
+  <script src="static/js/db.js?v=4.3.0"></script>
+  <script src="static/js/import_engine.js?v=4.3.0"></script>
+  <script src="static/js/indian_massive_catalogue.js?v=4.3.0"></script>
+  <script src="static/js/songs_data.js?v=4.3.0"></script>
+  <script src="static/js/app.js?v=4.3.0"></script>
 </body>
 </html>
