@@ -520,8 +520,13 @@ function setupEventListeners() {
       saveSearchHistory(exactQuery);
     }
     executeSearch(exactQuery, { explicitSubmit: true });
-    // On mobile viewports, dismiss virtual keyboard so results are immediately visible
-    if (typeof window !== "undefined" && window.innerWidth <= 768 && typeof DOM.searchInput.blur === "function") {
+    // On mobile phones & mobile "Desktop site" mode (touch devices), dismiss virtual keyboard so results are visible
+    const isTouchOrNarrow = typeof window !== "undefined" && (
+      window.innerWidth <= 980 ||
+      (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0) ||
+      (typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches)
+    );
+    if (isTouchOrNarrow && typeof DOM.searchInput.blur === "function") {
       DOM.searchInput.blur();
     }
     if (shouldScroll && exactQuery && exactQuery.trim()) {
@@ -556,23 +561,36 @@ function setupEventListeners() {
     DOM.searchInput.addEventListener("input", (e) => {
       clearTimeout(searchInputDebounceTimer);
       const val = e.target.value;
+      const trimmedVal = (val || "").trim();
       if (DOM.clearSearchBtn) {
         DOM.clearSearchBtn.style.display = val && val.length > 0 ? "inline-flex" : "none";
       }
-      if (!val || !val.trim()) {
-        executeSearch("");
-        if (typeof window !== "undefined" && typeof window._renderSearchSuggestions === "function") {
-          window._renderSearchSuggestions("");
-        }
+      // Debounce ALL edits including deletion to empty so holding Backspace stays instant on mobile!
+      if (!trimmedVal) {
+        searchInputDebounceTimer = setTimeout(() => {
+          executeSearch("");
+          if (typeof window !== "undefined" && typeof window._renderSearchSuggestions === "function") {
+            window._renderSearchSuggestions("");
+          }
+        }, 180);
         return;
       }
-      // 200ms debounce keeps Android/mobile typing smooth and never overwrites user input
+      // While deleting down to a single character, skip heavy full-catalogue rendering & API fetches
+      if (trimmedVal.length < 2) {
+        searchInputDebounceTimer = setTimeout(() => {
+          if (typeof window !== "undefined" && typeof window._renderSearchSuggestions === "function") {
+            window._renderSearchSuggestions(val);
+          }
+        }, 180);
+        return;
+      }
+      // Single search pass (passes precomputed `detailed` straight to suggestions — ZERO duplicate work!)
       searchInputDebounceTimer = setTimeout(() => {
-        executeSearch(val);
+        const detailed = executeSearch(val, { fromTyping: true });
         if (typeof window !== "undefined" && typeof window._renderSearchSuggestions === "function") {
-          window._renderSearchSuggestions(val);
+          window._renderSearchSuggestions(val, detailed);
         }
-      }, 200);
+      }, 240);
     });
 
     DOM.searchInput.addEventListener("keydown", (e) => {
@@ -1499,9 +1517,25 @@ var _catalogueVocabMap = null;
 var _catalogueVocabByCanonFirstChar = null;
 var _tokenInvertedIndex = null;
 var _canonInvertedIndex = null;
+var _compactTitleIndex = null;
 
 function indexSingleSong(s) {
   if (!s || !_tokenInvertedIndex || !_canonInvertedIndex || !_catalogueVocabMap) return;
+  if (_compactTitleIndex) {
+    const ct = s._compactTitle || normalizeCompact(s.title || "");
+    if (ct && ct.length >= 3) {
+      if (!_compactTitleIndex.has(ct)) _compactTitleIndex.set(ct, []);
+      _compactTitleIndex.get(ct).push(s);
+    }
+    if (Array.isArray(s._compactAltTitles)) {
+      for (const cat of s._compactAltTitles) {
+        if (cat && cat.length >= 3) {
+          if (!_compactTitleIndex.has(cat)) _compactTitleIndex.set(cat, []);
+          _compactTitleIndex.get(cat).push(s);
+        }
+      }
+    }
+  }
   const altTitlesText = Array.isArray(s.alt_titles) ? s.alt_titles.join(" ") : (Array.isArray(s.alternate_titles) ? s.alternate_titles.join(" ") : (s.alt_titles || s.alternate_titles || ""));
   const rawCombined = `${s.title || ""} ${altTitlesText} ${s.album || ""} ${s.movie || ""} ${s.artist || ""} ${s.singer || ""} ${s.composer || ""} ${s.music_director || ""} ${s.lyricist || ""} ${s.lyrics_snippet || ""} ${(s.tags || []).join(" ")}`;
   const text = rawCombined.toLowerCase();
@@ -1544,6 +1578,7 @@ function buildSearchIndex(songsList) {
   _catalogueVocabByCanonFirstChar = new Map();
   _tokenInvertedIndex = new Map();
   _canonInvertedIndex = new Map();
+  _compactTitleIndex = new Map();
 
   for (const kw of KNOWN_VALID_SONG_WORDS) {
     _catalogueVocabMap.set(kw, 50);
@@ -2758,7 +2793,8 @@ function matchSongQuery(song, rawQuery) {
   return scoreAndMatchSong(song, rawQuery).matched;
 }
 
-// Fast candidate retrieval using inverted token and canonical indexes (Latin + Multilingual Unicode)
+// Fast O(1) candidate retrieval using inverted token, canonical, and compact title indexes
+// Returns [] (NOT all 7,242 songs!) when zero index entries match so unknown/partial words resolve in < 1ms.
 function getCandidateSongs(ctx) {
   if (!_tokenInvertedIndex || !_canonInvertedIndex) return AppState.masterSongs;
   if (ctx.isPureAllSongsQuery || ctx.isPureEraQuery || ctx.isSpecificYearOnly || ctx.isGenericMovieQuery || ctx.isPureTypeQuery || ctx.is1980to2026Query) {
@@ -2767,9 +2803,24 @@ function getCandidateSongs(ctx) {
 
   const tokens = ctx.tokens || [];
   const multiTokens = (ctx.hasNonLatin && ctx.rawMultilingualQ) ? ctx.rawMultilingualQ.split(" ").filter(t => t.length >= 2) : [];
-  if (tokens.length === 0 && multiTokens.length === 0) return AppState.masterSongs;
+  if (tokens.length === 0 && multiTokens.length === 0 && (!ctx.compactQ || ctx.compactQ.length < 3)) {
+    return [];
+  }
 
   const candidateSet = new Set();
+
+  // O(1) compact title lookup (handles "sambanathu" <-> "Samba Nathu", "naatunaatu" <-> "Naatu Naatu")
+  if (_compactTitleIndex) {
+    if (ctx.compactQ && ctx.compactQ.length >= 3) {
+      const cList = _compactTitleIndex.get(ctx.compactQ);
+      if (cList) for (let j = 0; j < cList.length; j++) candidateSet.add(cList[j]);
+    }
+    if (ctx.cleanCompactQ && ctx.cleanCompactQ !== ctx.compactQ && ctx.cleanCompactQ.length >= 3) {
+      const cList2 = _compactTitleIndex.get(ctx.cleanCompactQ);
+      if (cList2) for (let j = 0; j < cList2.length; j++) candidateSet.add(cList2[j]);
+    }
+  }
+
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     const stem = ctx.stemTokens ? ctx.stemTokens[i] : tok;
@@ -2791,11 +2842,12 @@ function getCandidateSongs(ctx) {
     if (listM) for (let j = 0; j < listM.length; j++) candidateSet.add(listM[j]);
   }
 
-  if (candidateSet.size > 0 && candidateSet.size < AppState.masterSongs.length) {
+  if (candidateSet.size > 0) {
     return Array.from(candidateSet);
   }
 
-  return AppState.masterSongs;
+  // Only return [] when index truly has zero hits (eliminates 17x 7,242-song scans per keystroke!)
+  return [];
 }
 
 // Compute separate "Did you mean..." spelling suggestions WITHOUT overwriting the user's input
@@ -2951,17 +3003,21 @@ function searchMasterSongsDetailed(rawQuery) {
   }
 
   // Stage 1-4 & 5 scoring against EXACT user query (NO silent autocorrect rewrite!)
-  const runScoredSearch = (searchCtx, stageFloor = 0) => {
+  // Uses O(1) inverted index candidates — ZERO redundant 7,242-song scans per variant!
+  const runScoredSearch = (searchCtx, stageFloor = 0, allowFullFallback = false) => {
     const out = [];
     const candidates = getCandidateSongs(searchCtx);
-    for (const song of candidates) {
+    for (let i = 0; i < candidates.length; i++) {
+      const song = candidates[i];
       const res = scoreSongWithContext(song, searchCtx);
       if (res.matched && res.score >= 500) {
         out.push({ song, score: res.score, stage: Math.max(res.stage || 5, stageFloor) });
       }
     }
-    if (out.length === 0 && candidates.length < AppState.masterSongs.length) {
-      for (const song of AppState.masterSongs) {
+    if (allowFullFallback && out.length === 0 && candidates.length === 0 && (searchCtx.hasNonLatin || (searchCtx.tokens && searchCtx.tokens.length === 1 && searchCtx.tokens[0].length >= 4))) {
+      // Only run a single fallback scan for exact non-Latin substrings or single long words (e.g., typo fallback)
+      for (let i = 0; i < AppState.masterSongs.length; i++) {
+        const song = AppState.masterSongs[i];
         const res = scoreSongWithContext(song, searchCtx);
         if (res.matched && res.score >= 500) {
           out.push({ song, score: res.score, stage: Math.max(res.stage || 5, stageFloor) });
@@ -2971,19 +3027,20 @@ function searchMasterSongsDetailed(rawQuery) {
     return out;
   };
 
-  let results = runScoredSearch(ctx, 0);
+  let results = runScoredSearch(ctx, 0, ctx.hasNonLatin);
 
   // Also test direct spacing/transliteration variations internally when no Stage 1 exact title match exists
   // (e.g. "sambanathu" <-> "samba nathu", "சம்பா நாத்து" <-> "samba naathu", "Nee Kidaithai" <-> "Nee Kidaithal")
-  // NEVER changes the user's input text!
+  // Uses ONLY O(1) indexed candidates (NO full-table scan per variant!). NEVER changes user input text!
   const hasExactStage1 = results.some(r => r.stage === 1);
   if (!hasExactStage1 && typeof getSearchQueryVariants === "function") {
-    const variants = getSearchQueryVariants(rawQuery).slice(1, 16);
+    const maxVariants = (rawQuery.trim().length <= 4) ? 5 : 16;
+    const variants = getSearchQueryVariants(rawQuery).slice(1, maxVariants);
     const byId = new Map(results.map(r => [r.song.id, r]));
     for (const v of variants) {
       const vCtx = buildQueryContext(v);
       if (!vCtx) continue;
-      const vMatches = runScoredSearch(vCtx, 2); // Direct transliteration variation sits at Stage 2+ (below exact literal title!)
+      const vMatches = runScoredSearch(vCtx, 2, false);
       for (const m of vMatches) {
         const existing = byId.get(m.song.id);
         if (!existing || m.stage < existing.stage || (m.stage === existing.stage && m.score > existing.score)) {
@@ -3001,8 +3058,8 @@ function searchMasterSongsDetailed(rawQuery) {
   }
 
   const dedupedDirect = deduplicateToOriginals(results, rawQuery, false);
-  const suggestions = computeSpellingSuggestions(rawQuery, dedupedDirect.length);
-  const relatedSongs = findRelatedSongs(dedupedDirect, rawQuery, 12);
+  const suggestions = (rawQuery.trim().length >= 3) ? computeSpellingSuggestions(rawQuery, dedupedDirect.length) : [];
+  const relatedSongs = (dedupedDirect.length > 0 && rawQuery.trim().length >= 3) ? findRelatedSongs(dedupedDirect, rawQuery, 12) : [];
 
   return {
     exactMatches: dedupedDirect,
@@ -3210,7 +3267,7 @@ function autoImportSongToCatalogue(song) {
 // 5. Deterministic Search Engine with Race-Condition Protection
 // ==========================================================================
 
-function executeSearch(rawQuery) {
+function executeSearch(rawQuery, options = {}) {
   const trimmed = (rawQuery || "").trim();
   const normalized = normalizeSearchText(trimmed);
 
@@ -3218,6 +3275,7 @@ function executeSearch(rawQuery) {
   AppState.searchRequestId++;
   const thisRequestId = AppState.searchRequestId;
   clearTimeout(AppState.searchDebounceTimer);
+  clearTimeout(AppState.searchDebounceTimer2);
   clearTimeout(AppState.inputAutoCorrectTimer);
   if (AppState.activeSearchAbortController) {
     try { AppState.activeSearchAbortController.abort(); } catch (_) {}
@@ -3304,28 +3362,36 @@ function executeSearch(rawQuery) {
     renderContent();
 
     // Query online authorized metadata APIs in background using the EXACT user query
+    const onlineDelay = options && options.fromTyping ? 600 : 220;
     AppState.searchDebounceTimer = setTimeout(() => {
       fetchSpotifySearchResults(trimmed, thisRequestId, true /* isParallel */);
-    }, 280);
+    }, onlineDelay);
 
     // If an optional Flask backend is configured, query asynchronously for extra live matches
     if (API_BASE) {
-      setTimeout(() => {
+      AppState.searchDebounceTimer2 = setTimeout(() => {
         fetchBackendSearchResults(trimmed, thisRequestId);
-      }, 320);
+      }, onlineDelay + 60);
     }
   } else {
-    // Zero local matches — query online authorized metadata APIs IMMEDIATELY with exact query!
+    // Zero local matches — query online authorized metadata APIs IMMEDIATELY (or slightly debounced while typing)
     AppState.searchResults = [];
     AppState.isSpotifyFallbackResults = false;
     AppState.isFetchingSpotify = true;
     renderContent();
 
-    fetchSpotifySearchResults(trimmed, thisRequestId, false /* isParallel */);
-    if (API_BASE) {
-      fetchBackendSearchResults(trimmed, thisRequestId);
+    const emptyDelay = options && options.fromTyping ? 350 : 0;
+    if (emptyDelay > 0) {
+      AppState.searchDebounceTimer = setTimeout(() => {
+        fetchSpotifySearchResults(trimmed, thisRequestId, false /* isParallel */);
+        if (API_BASE) fetchBackendSearchResults(trimmed, thisRequestId);
+      }, emptyDelay);
+    } else {
+      fetchSpotifySearchResults(trimmed, thisRequestId, false /* isParallel */);
+      if (API_BASE) fetchBackendSearchResults(trimmed, thisRequestId);
     }
   }
+  return detailed;
 }
 
 // Reliable Dual-Mirror JioSaavn API Client with Automatic Failover
@@ -8443,7 +8509,7 @@ function initSearchSuggestions() {
 
   let selectedIndex = -1;
 
-  const renderSuggestionsForQuery = (rawQ) => {
+  const renderSuggestionsForQuery = (rawQ, precomputedDetailed = null) => {
     const q = (rawQ || "").trim();
     selectedIndex = -1;
 
@@ -8496,7 +8562,7 @@ function initSearchSuggestions() {
       return;
     }
 
-    const detailed = searchMasterSongsDetailed(q);
+    const detailed = precomputedDetailed || searchMasterSongsDetailed(q);
     const matches = detailed.exactMatches.slice(0, 6);
     const suggestions = detailed.suggestions || [];
 

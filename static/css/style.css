@@ -5510,3 +5510,103 @@ body {
     grid-template-columns: minmax(0, 1fr) !important;
   }
 }
+
+/* ==========================================================================
+   Android "Desktop Site" Mode (980px-1240px) & Touch Performance Fix
+   ========================================================================== */
+@media (max-width: 1240px) {
+  .navbar {
+    flex-wrap: wrap;
+    padding: 12px 18px;
+    gap: 10px 16px;
+    z-index: 1100;
+  }
+
+  .brand {
+    flex: 0 0 auto;
+  }
+
+  .nav-links {
+    gap: 18px;
+    flex: 0 1 auto;
+  }
+
+  .navbar-right {
+    flex: 1 0 100%;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .search-container {
+    flex: 1 1 320px;
+    max-width: 100%;
+    min-width: 240px;
+    order: 1;
+  }
+
+  .search-input {
+    min-height: 44px;
+    font-size: 16px !important;
+  }
+
+  .import-center-nav-btn,
+  .btn-open-player,
+  .theme-toggle-btn {
+    order: 2;
+    flex-shrink: 0;
+    min-height: 40px;
+  }
+
+  /* Prevent wrapped navbar from ever overlapping sticky featured player */
+  .featured-player-section {
+    position: relative;
+    top: auto;
+    z-index: 800;
+  }
+}
+
+/* Touch devices (including Android Chrome with "Desktop site" enabled!) */
+@media (pointer: coarse) {
+  body {
+    /* Removes major Android Chrome GPU repaint lag during typing, deleting & scrolling */
+    background-attachment: scroll;
+  }
+
+  .navbar {
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  .featured-player-section {
+    position: relative;
+    top: auto;
+    z-index: 800;
+  }
+
+  .search-submit-btn,
+  .clear-search-btn,
+  .voice-search-btn,
+  .voice-lang-pill,
+  .suggestion-item,
+  .play-circle-btn,
+  .f-ctrl-btn,
+  .f-play-pause-btn {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Keep play button visibly tappable without hover on touch screens */
+  .play-overlay {
+    opacity: 0.92;
+    background: transparent;
+  }
+  .play-circle-btn {
+    opacity: 1;
+  }
+}
