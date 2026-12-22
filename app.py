@@ -1119,6 +1119,93 @@ def download_song(song_id):
     return jsonify({"error": "Failed to prepare MP3 for download"}), 500
 
 
+@app.route("/api/downloads/verify", methods=["POST"])
+def verify_downloads():
+    """
+    Real-time server-side download file verification.
+    Checks whether each recorded file actually exists on disk inside DOWNLOAD_DIR
+    with size > 0. Strictly prevents path traversal attacks.
+    """
+    payload = request.get_json(silent=True) or {}
+    files = payload.get("files", [])
+    if not isinstance(files, list):
+        return jsonify({"ok": False, "error": "Invalid files list"}), 400
+
+    base_root = os.path.realpath(DOWNLOAD_DIR)
+    existing = []
+    missing = []
+
+    for item in files[:500]:
+        if not isinstance(item, dict):
+            continue
+        song_id = str(item.get("song_id") or "").strip()
+        raw_filename = str(item.get("filename") or "").strip()
+        if not song_id or not raw_filename or "\x00" in raw_filename:
+            continue
+
+        safe_folder = sanitize_manual_folder_py(item.get("folder") or "Uncategorized")
+        safe_filename = os.path.basename(raw_filename.replace("\\", "/"))
+        if not safe_filename or safe_filename in (".", ".."):
+            missing.append({"song_id": song_id, "reason": "invalid_filename"})
+            continue
+
+        candidate_path = os.path.realpath(os.path.join(base_root, safe_folder, safe_filename))
+        try:
+            in_root = os.path.commonpath([base_root, candidate_path]) == base_root
+        except ValueError:
+            in_root = False
+
+        if not in_root:
+            missing.append({"song_id": song_id, "reason": "outside_root"})
+            continue
+
+        found_path = None
+        if os.path.isfile(candidate_path) and os.path.getsize(candidate_path) > 0:
+            found_path = candidate_path
+        else:
+            # Also handle .mp3 / .m4a extension mismatch or moved category folder
+            base_no_ext = os.path.splitext(safe_filename)[0]
+            alt_mp3 = os.path.realpath(os.path.join(base_root, safe_folder, f"{base_no_ext}.mp3"))
+            try:
+                if os.path.commonpath([base_root, alt_mp3]) == base_root and os.path.isfile(alt_mp3) and os.path.getsize(alt_mp3) > 0:
+                    found_path = alt_mp3
+            except ValueError:
+                pass
+
+            if not found_path and os.path.isdir(base_root):
+                for entry in os.listdir(base_root):
+                    sub = os.path.join(base_root, entry)
+                    if not os.path.isdir(sub):
+                        continue
+                    for name_try in (safe_filename, f"{base_no_ext}.mp3"):
+                        check_p = os.path.realpath(os.path.join(sub, name_try))
+                        try:
+                            if os.path.commonpath([base_root, check_p]) == base_root and os.path.isfile(check_p) and os.path.getsize(check_p) > 0:
+                                found_path = check_p
+                                break
+                        except ValueError:
+                            continue
+                    if found_path:
+                        break
+
+        if found_path:
+            existing.append({
+                "song_id": song_id,
+                "filename": os.path.basename(found_path),
+                "folder": os.path.basename(os.path.dirname(found_path)),
+                "size": os.path.getsize(found_path)
+            })
+        else:
+            missing.append({"song_id": song_id, "reason": "not_found"})
+
+    return jsonify({
+        "ok": True,
+        "existing": existing,
+        "missing": missing,
+        "checked_count": len(existing) + len(missing)
+    })
+
+
 @app.route("/api/source-inspection")
 def inspect_source():
     """

@@ -128,6 +128,7 @@ const AppState = {
   favourites: safeGetStorage("pranesh_hub_favs", []),
   downloadedSongIds: new Set(safeGetStorage("pranesh_hub_downloaded_ids", [])),
   downloadCounts: safeGetStorage("pranesh_hub_download_counts", {}),
+  downloadRecords: safeGetStorage("pranesh_hub_download_records", {}),
   history: safeGetStorage("pranesh_hub_history", []),
   queue: [],
   isPlaylistOpen: false,
@@ -363,6 +364,9 @@ function initializeApp() {
   setupEventListeners();
   loadCatalogue();
   updateDownloadQualityUI();
+  if (typeof DownloadSyncManager !== "undefined" && typeof DownloadSyncManager.init === "function") {
+    DownloadSyncManager.init();
+  }
 }
 
 // Expose for testing or explicit invocation
@@ -4197,8 +4201,59 @@ function getSongDownloadCount(songOrId) {
   return AppState.downloadCounts[strId] || 0;
 }
 
+const DOWNLOAD_RECORDS_STORAGE_KEY = "pranesh_hub_download_records";
+
+function _persistDownloadState() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("pranesh_hub_downloaded_ids", JSON.stringify(Array.from(AppState.downloadedSongIds || [])));
+      localStorage.setItem("pranesh_hub_download_counts", JSON.stringify(AppState.downloadCounts || {}));
+      localStorage.setItem(DOWNLOAD_RECORDS_STORAGE_KEY, JSON.stringify(AppState.downloadRecords || {}));
+    }
+  } catch (_) {}
+}
+
+function getDownloadRecord(songOrId) {
+  if (!songOrId || !AppState.downloadRecords) return null;
+  if (typeof songOrId === "object") {
+    if (songOrId.id && AppState.downloadRecords[String(songOrId.id)]) {
+      return AppState.downloadRecords[String(songOrId.id)];
+    }
+    const key = getSongDownloadKey(songOrId);
+    if (key) {
+      for (const rec of Object.values(AppState.downloadRecords)) {
+        if (rec && rec.downloadKey === key) return rec;
+      }
+    }
+    return null;
+  }
+  const strId = String(songOrId);
+  if (AppState.downloadRecords[strId]) return AppState.downloadRecords[strId];
+  for (const rec of Object.values(AppState.downloadRecords)) {
+    if (rec && rec.downloadKey === strId) return rec;
+  }
+  return null;
+}
+
+function getSongDownloadStatus(songOrId) {
+  if (!songOrId || !AppState.downloadedSongIds) return "none";
+  const rec = getDownloadRecord(songOrId);
+  if (rec) {
+    if (rec.verified === true) return "verified";
+    if (rec.mode === "browser_download" || rec.verified === false) return "unverified";
+  }
+  const inSet = (typeof songOrId === "object")
+    ? Boolean((songOrId.id && AppState.downloadedSongIds.has(String(songOrId.id))) || (getSongDownloadKey(songOrId) && AppState.downloadedSongIds.has(getSongDownloadKey(songOrId))))
+    : AppState.downloadedSongIds.has(String(songOrId));
+  if (!inSet) return "none";
+  // Legacy localStorage ID with no file-system record: mark honestly as unverified until checked
+  return "unverified";
+}
+
 function isSongDownloaded(songOrId) {
   if (!songOrId || !AppState.downloadedSongIds) return false;
+  const rec = getDownloadRecord(songOrId);
+  if (rec && rec.missing === true) return false;
   if (typeof songOrId === "object") {
     if (songOrId.id && AppState.downloadedSongIds.has(String(songOrId.id))) return true;
     const key = getSongDownloadKey(songOrId);
@@ -4209,13 +4264,146 @@ function isSongDownloaded(songOrId) {
   return AppState.downloadedSongIds.has(strId);
 }
 
-function markSongDownloaded(songOrId) {
+function _buildCardDownloadGroupHTML(idStr, songTitle, status, rec = null) {
+  if (status === "verified") {
+    const folderTip = (rec && rec.folderName) ? ` in Downloads/${rec.folderName}/${rec.filename || ""}` : "";
+    return `
+      <span class="download-status-badge already-downloaded" title="Verified on your device${escapeAttr(folderTip)}">✓ Already Downloaded</span>
+      <button class="download-btn download-again-btn card-download-trigger card-download-again-trigger is-downloaded" data-id="${escapeAttr(idStr)}" data-force="true" title="Download ${escapeAttr(songTitle)} again">
+        <span>🔄</span> Download Again
+      </button>
+    `;
+  }
+  if (status === "unverified") {
+    return `
+      <span class="download-status-badge download-unverified" title="Browser cannot automatically inspect your Files app — tap Verify Downloads to check if this file still exists">⏳ Unverified</span>
+      <button class="download-btn card-download-trigger download-again-btn card-download-again-trigger is-downloaded" data-id="${escapeAttr(idStr)}" data-force="true" title="Download ${escapeAttr(songTitle)} (tap Verify Downloads to check existing file)">
+        <span>🔄</span> Download Again
+      </button>
+    `;
+  }
+  return `
+    <button class="download-btn card-download-trigger" data-id="${escapeAttr(idStr)}" title="Download ${escapeAttr(songTitle)} MP3">
+      <span>⬇️</span> Download
+    </button>
+  `;
+}
+
+function _updateDownloadDOMForSong(idStr, songTitle, songObj = null) {
+  if (typeof document === "undefined") return;
+  try {
+    const target = songObj || idStr;
+    const status = getSongDownloadStatus(target);
+    const rec = getDownloadRecord(target);
+    if (idStr && typeof document.querySelectorAll === "function") {
+      const escapedSel = escapeAttr(idStr);
+      const groups = document.querySelectorAll(`.card-download-group[data-id="${escapedSel}"]`);
+      groups.forEach(group => {
+        group.innerHTML = _buildCardDownloadGroupHTML(idStr, songTitle, status, rec);
+        const btn = group.querySelector(".card-download-trigger");
+        if (btn) {
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            const s = (typeof getSongById === "function") ? getSongById(idStr) : (songObj && typeof songObj === "object" ? songObj : null);
+            if (s) handleDownloadAction(s, btn);
+          };
+        }
+      });
+
+      const standaloneBtns = document.querySelectorAll(`.card-download-trigger[data-id="${escapedSel}"]`);
+      standaloneBtns.forEach(btn => {
+        if (!btn.closest(".card-download-group")) {
+          if (status === "verified" || status === "unverified") {
+            btn.classList.add("is-downloaded", "download-again-btn", "card-download-again-trigger");
+            btn.setAttribute("data-force", "true");
+            btn.innerHTML = "<span>🔄</span> Download Again";
+            btn.title = status === "verified"
+              ? `Verified on device - Download "${songTitle}" Again`
+              : `Unverified in Files app - Download "${songTitle}" Again`;
+          } else {
+            btn.classList.remove("is-downloaded", "download-again-btn", "card-download-again-trigger");
+            if (typeof btn.removeAttribute === "function") btn.removeAttribute("data-force");
+            btn.innerHTML = "<span>⬇️</span> Download";
+            btn.title = `Download ${songTitle} MP3`;
+          }
+        }
+      });
+    }
+    if (AppState.currentSong && (AppState.currentSong.id === idStr || (songObj && typeof songObj === "object" && AppState.currentSong.id === songObj.id))) {
+      resetFeaturedDownloadButton(AppState.currentSong);
+      resetPlayerDownloadButton(AppState.currentSong);
+      resetFullscreenDownloadButton(AppState.currentSong);
+    }
+  } catch (_) {}
+}
+
+function clearSongDownloaded(songOrId) {
+  if (!songOrId) return false;
+  if (!AppState.downloadedSongIds) AppState.downloadedSongIds = new Set();
+  if (!AppState.downloadRecords) AppState.downloadRecords = {};
+
+  let idStr = "";
+  let keyStr = "";
+  let songTitle = "Song";
+  let songObj = null;
+
+  if (typeof songOrId === "object") {
+    songObj = songOrId;
+    idStr = songOrId.id ? String(songOrId.id) : "";
+    keyStr = getSongDownloadKey(songOrId);
+    songTitle = songOrId.title || "Song";
+  } else {
+    idStr = String(songOrId);
+    const existingRec = AppState.downloadRecords[idStr];
+    if (existingRec && existingRec.downloadKey) keyStr = existingRec.downloadKey;
+    const looked = (typeof getSongById === "function") ? getSongById(idStr) : null;
+    if (looked) {
+      songObj = looked;
+      songTitle = looked.title || songTitle;
+      if (!keyStr) keyStr = getSongDownloadKey(looked);
+    }
+  }
+
+  let removed = false;
+  if (idStr && AppState.downloadedSongIds.has(idStr)) {
+    AppState.downloadedSongIds.delete(idStr);
+    removed = true;
+  }
+  if (keyStr && AppState.downloadedSongIds.has(keyStr)) {
+    AppState.downloadedSongIds.delete(keyStr);
+    removed = true;
+  }
+  if (idStr && AppState.downloadRecords[idStr]) {
+    delete AppState.downloadRecords[idStr];
+    removed = true;
+  }
+  if (keyStr) {
+    for (const [recId, rec] of Object.entries(AppState.downloadRecords)) {
+      if (rec && rec.downloadKey === keyStr) {
+        delete AppState.downloadRecords[recId];
+        AppState.downloadedSongIds.delete(recId);
+        removed = true;
+      }
+    }
+  }
+
+  if (removed) {
+    _persistDownloadState();
+    _updateDownloadDOMForSong(idStr, songTitle, songObj);
+  }
+  return removed;
+}
+
+function markSongDownloaded(songOrId, meta = null) {
   if (!songOrId) return;
   if (!AppState.downloadedSongIds) {
     AppState.downloadedSongIds = new Set();
   }
   if (!AppState.downloadCounts) {
     AppState.downloadCounts = {};
+  }
+  if (!AppState.downloadRecords) {
+    AppState.downloadRecords = {};
   }
   let idStr = "";
   let keyStr = "";
@@ -4238,53 +4426,518 @@ function markSongDownloaded(songOrId) {
     AppState.downloadCounts[idStr] = (AppState.downloadCounts[idStr] || 0) + 1;
   }
 
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem("pranesh_hub_downloaded_ids", JSON.stringify(Array.from(AppState.downloadedSongIds)));
-      localStorage.setItem("pranesh_hub_download_counts", JSON.stringify(AppState.downloadCounts));
+  // Record exact file metadata for real-time existence verification
+  if (idStr) {
+    const mode = (meta && meta.mode) ? meta.mode : "verified_legacy";
+    const isVerified = (meta && typeof meta.verified === "boolean")
+      ? meta.verified
+      : (mode !== "browser_download");
+    const defaultFolder = (typeof ManualCategoryManager !== "undefined" && typeof ManualCategoryManager.getFolderName === "function")
+      ? ManualCategoryManager.getFolderName(songOrId)
+      : "Uncategorized";
+    AppState.downloadRecords[idStr] = {
+      songId: idStr,
+      downloadKey: keyStr || "",
+      filename: (meta && meta.filename) ? meta.filename : "",
+      folderName: (meta && meta.folderName) ? meta.folderName : defaultFolder,
+      size: (meta && typeof meta.size === "number") ? meta.size : 0,
+      savedAt: Date.now(),
+      mode,
+      verified: isVerified,
+      lastVerifiedAt: isVerified ? Date.now() : 0
+    };
+  }
+
+  _persistDownloadState();
+  _updateDownloadDOMForSong(idStr, songTitle, typeof songOrId === "object" ? songOrId : null);
+}
+
+// ==========================================================================
+// REAL-TIME DOWNLOAD STATUS SYNCHRONIZATION MANAGER
+// Verifies actual files on disk before showing "Downloaded".
+// Detects externally deleted files (Files app / Desktop Explorer), clears
+// their Downloaded status immediately, and allows immediate re-download.
+// ==========================================================================
+const DownloadSyncManager = {
+  _initialized: false,
+  _lastSyncAt: 0,
+  _isSyncing: false,
+  _lastSummary: { checked: 0, verified: 0, removed: 0, unverified: 0, mode: "none", at: 0 },
+
+  init() {
+    if (this._initialized) return;
+    this._initialized = true;
+
+    // 1. Auto-restore persisted directory handle & verify on app open / refresh
+    this.restoreHandleAndVerify({ silent: true });
+
+    // 2. Auto-sync whenever user returns from Files app / another tab / window
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && (Date.now() - this._lastSyncAt > 3000)) {
+          this.verifyAll({ silent: true, interactive: false });
+        }
+      });
     }
-  } catch (_) {}
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("focus", () => {
+        if (Date.now() - this._lastSyncAt > 3000) {
+          this.verifyAll({ silent: true, interactive: false });
+        }
+      });
+    }
+  },
 
-  // Realtime DOM update: reflect downloaded state on any existing card buttons and player buttons without refresh
-  if (typeof document !== "undefined") {
+  async restoreHandleAndVerify({ silent = true } = {}) {
     try {
-      if (idStr && typeof document.querySelectorAll === "function") {
-        const groups = document.querySelectorAll(`.card-download-group[data-id="${escapeAttr(idStr)}"]`);
-        groups.forEach(group => {
-          group.innerHTML = `
-            <span class="download-status-badge already-downloaded" title="Already saved on your device">✓ Already Downloaded</span>
-            <button class="download-btn download-again-btn card-download-trigger card-download-again-trigger is-downloaded" data-id="${escapeAttr(idStr)}" data-force="true" title="Download ${escapeAttr(songTitle)} again">
-              <span>🔄</span> Download Again
-            </button>
-          `;
-          const againBtn = group.querySelector(".download-again-btn");
-          if (againBtn) {
-            againBtn.onclick = (e) => {
-              e.stopPropagation();
-              const s = (typeof getSongById === "function") ? getSongById(idStr) : (typeof songOrId === "object" ? songOrId : null);
-              if (s) handleDownloadAction(s, againBtn);
-            };
-          }
-        });
-
-        const cardBtns = document.querySelectorAll(`.card-download-trigger[data-id="${escapeAttr(idStr)}"]:not(.download-again-btn)`);
-        cardBtns.forEach(btn => {
-          if (!btn.closest(".card-download-group")) {
-            btn.classList.add("is-downloaded", "download-again-btn", "card-download-again-trigger");
-            btn.setAttribute("data-force", "true");
-            btn.innerHTML = "<span>🔄</span> Download Again";
-            btn.title = `Already Downloaded - Download "${songTitle}" Again`;
-          }
-        });
-      }
-      if (AppState.currentSong && (AppState.currentSong.id === idStr || (typeof songOrId === "object" && AppState.currentSong.id === songOrId.id))) {
-        resetFeaturedDownloadButton(AppState.currentSong);
-        resetPlayerDownloadButton(AppState.currentSong);
-        resetFullscreenDownloadButton(AppState.currentSong);
+      if (!DownloadFolderManager.rootDirHandle && typeof MusicDB !== "undefined" && typeof MusicDB.getSetting === "function") {
+        const savedHandle = await MusicDB.getSetting("downloads_dir_handle");
+        if (savedHandle && typeof savedHandle.getDirectoryHandle === "function") {
+          DownloadFolderManager.rootDirHandle = savedHandle;
+        }
       }
     } catch (_) {}
+    return this.verifyAll({ silent, interactive: false });
+  },
+
+  _getTrackedEntries() {
+    const records = AppState.downloadRecords || {};
+    const entries = [];
+    const seen = new Set();
+
+    for (const [id, rec] of Object.entries(records)) {
+      if (!rec) continue;
+      seen.add(id);
+      entries.push({
+        songId: id,
+        downloadKey: rec.downloadKey || "",
+        filename: rec.filename || "",
+        folderName: rec.folderName || "Uncategorized",
+        mode: rec.mode || "browser_download"
+      });
+    }
+
+    // Also include legacy downloadedSongIds without a structured record
+    if (AppState.downloadedSongIds) {
+      for (const rawId of AppState.downloadedSongIds) {
+        if (seen.has(rawId)) continue;
+        // Skip normalized "title - artist" keys if song ID already tracked
+        if (rawId.includes(" - ") && entries.some(e => e.downloadKey === rawId)) continue;
+        const songObj = (typeof getSongById === "function") ? getSongById(rawId) : null;
+        if (!songObj && rawId.includes(" - ")) continue;
+        const titleClean = songObj ? (songObj.title || "Song").replace(/[/\\?%*:|"<>]/g, "").trim().substring(0, 80) : "";
+        const artistClean = songObj ? (songObj.artist || "Artist").replace(/[/\\?%*:|"<>]/g, "").trim().substring(0, 60) : "";
+        const guessFile = (titleClean && artistClean) ? `${titleClean} - ${artistClean}.m4a` : "";
+        entries.push({
+          songId: rawId,
+          downloadKey: songObj ? getSongDownloadKey(songObj) : "",
+          filename: guessFile,
+          folderName: songObj ? ManualCategoryManager.getFolderName(songObj) : "Uncategorized",
+          mode: "browser_download"
+        });
+      }
+    }
+    return entries;
+  },
+
+  async _checkFileInDirHandle(dirHandle, filename) {
+    if (!dirHandle || !filename) return { exists: false, size: 0 };
+    const dotIdx = filename.lastIndexOf(".");
+    const base = dotIdx > 0 ? filename.substring(0, dotIdx) : filename;
+    const candidates = [filename];
+    if (!filename.toLowerCase().endsWith(".mp3")) candidates.push(`${base}.mp3`);
+    if (!filename.toLowerCase().endsWith(".m4a")) candidates.push(`${base}.m4a`);
+
+    for (const name of candidates) {
+      try {
+        const fh = await dirHandle.getFileHandle(name, { create: false });
+        const file = await fh.getFile();
+        if (file && file.size > 0) {
+          return { exists: true, size: file.size, matchedName: name };
+        }
+      } catch (err) {
+        if (err && err.name !== "NotFoundError") {
+          throw err;
+        }
+      }
+    }
+    return { exists: false, size: 0 };
+  },
+
+  async verifyAgainstDirectoryHandle(rootHandle, entries, { interactive = false } = {}) {
+    if (!rootHandle) return null;
+    if (typeof rootHandle.queryPermission === "function") {
+      let perm = await rootHandle.queryPermission({ mode: "read" });
+      if (perm !== "granted" && interactive && typeof rootHandle.requestPermission === "function") {
+        perm = await rootHandle.requestPermission({ mode: "read" });
+      }
+      if (perm !== "granted") {
+        return { permissionDenied: true, checked: 0, verified: 0, removed: 0, unverified: entries.length, mode: "fs_handle_locked" };
+      }
+    }
+
+    // Build list of available subdirectories (for fallback lookup if user moved a file across folders)
+    const subDirs = [];
+    if (typeof rootHandle.values === "function") {
+      try {
+        for await (const entry of rootHandle.values()) {
+          if (entry && entry.kind === "directory") {
+            subDirs.push(entry);
+          }
+        }
+      } catch (_) {}
+    }
+
+    let verified = 0;
+    let removed = 0;
+    let unverified = 0;
+
+    for (const item of entries) {
+      if (!item.filename) {
+        unverified++;
+        continue;
+      }
+
+      let found = false;
+      let foundFolder = item.folderName;
+      let foundName = item.filename;
+      let foundSize = 0;
+
+      // 1. Check the exact manual category folder first
+      try {
+        const catDir = await rootHandle.getDirectoryHandle(item.folderName || "Uncategorized", { create: false });
+        const chk = await this._checkFileInDirHandle(catDir, item.filename);
+        if (chk.exists) {
+          found = true;
+          foundName = chk.matchedName;
+          foundSize = chk.size;
+        }
+      } catch (err) {
+        if (err && err.name !== "NotFoundError") {
+          console.warn("[DownloadSyncManager] Folder check notice:", err.message || err);
+        }
+      }
+
+      // 2. Check root folder itself (e.g. direct Downloads/ file)
+      if (!found) {
+        try {
+          const rootChk = await this._checkFileInDirHandle(rootHandle, item.filename);
+          if (rootChk.exists) {
+            found = true;
+            foundFolder = "";
+            foundName = rootChk.matchedName;
+            foundSize = rootChk.size;
+          }
+        } catch (_) {}
+      }
+
+      // 3. Fallback: check other category subfolders (in case user moved or recategorized it)
+      if (!found && subDirs.length > 0) {
+        for (const sub of subDirs) {
+          if (sub.name === item.folderName) continue;
+          try {
+            const subChk = await this._checkFileInDirHandle(sub, item.filename);
+            if (subChk.exists) {
+              found = true;
+              foundFolder = sub.name;
+              foundName = subChk.matchedName;
+              foundSize = subChk.size;
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+
+      if (found) {
+        verified++;
+        AppState.downloadedSongIds.add(item.songId);
+        if (item.downloadKey) AppState.downloadedSongIds.add(item.downloadKey);
+        AppState.downloadRecords[item.songId] = {
+          ...(AppState.downloadRecords[item.songId] || {}),
+          songId: item.songId,
+          downloadKey: item.downloadKey,
+          filename: foundName,
+          folderName: foundFolder || item.folderName,
+          size: foundSize,
+          mode: "fs_handle",
+          verified: true,
+          lastVerifiedAt: Date.now()
+        };
+        _updateDownloadDOMForSong(item.songId, (AppState.downloadRecords[item.songId] || {}).filename || "Song", (typeof getSongById === "function") ? getSongById(item.songId) : null);
+      } else {
+        // File does NOT exist or is 0 bytes → immediately remove Downloaded status!
+        removed++;
+        clearSongDownloaded(item.songId);
+      }
+    }
+
+    _persistDownloadState();
+    return {
+      checked: entries.length,
+      verified,
+      removed,
+      unverified,
+      mode: "fs_handle",
+      at: Date.now()
+    };
+  },
+
+  async verifyAgainstBackend(entries) {
+    if (typeof API_BASE === "undefined" || !API_BASE || typeof fetch !== "function") return null;
+    const filesPayload = entries
+      .filter(e => e.songId && e.filename)
+      .map(e => ({ song_id: e.songId, filename: e.filename, folder: e.folderName || "Uncategorized" }));
+    if (filesPayload.length === 0) return null;
+
+    try {
+      const res = await fetch(`${API_BASE}/api/downloads/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files: filesPayload })
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!data || !data.ok) return null;
+
+      let verified = 0;
+      let removed = 0;
+      for (const ex of (data.existing || [])) {
+        verified++;
+        AppState.downloadedSongIds.add(ex.song_id);
+        AppState.downloadRecords[ex.song_id] = {
+          ...(AppState.downloadRecords[ex.song_id] || {}),
+          songId: ex.song_id,
+          filename: ex.filename,
+          folderName: ex.folder,
+          size: ex.size,
+          mode: "backend",
+          verified: true,
+          lastVerifiedAt: Date.now()
+        };
+        _updateDownloadDOMForSong(ex.song_id, ex.filename, (typeof getSongById === "function") ? getSongById(ex.song_id) : null);
+      }
+      for (const miss of (data.missing || [])) {
+        removed++;
+        clearSongDownloaded(miss.song_id);
+      }
+      _persistDownloadState();
+      return {
+        checked: filesPayload.length,
+        verified,
+        removed,
+        unverified: Math.max(0, entries.length - filesPayload.length),
+        mode: "backend",
+        at: Date.now()
+      };
+    } catch (_) {
+      return null;
+    }
+  },
+
+  verifyAgainstFileList(fileList) {
+    const entries = this._getTrackedEntries();
+    if (!fileList || entries.length === 0) {
+      return { checked: 0, verified: 0, removed: 0, unverified: 0, mode: "file_picker_verify", at: Date.now() };
+    }
+
+    // Map lowercase filename -> array of { name, size, folder }
+    const available = new Map();
+    for (const f of Array.from(fileList)) {
+      if (!f || !f.name || !(f.size > 0)) continue;
+      const lower = f.name.toLowerCase();
+      const rel = String(f.webkitRelativePath || "");
+      const parts = rel.split("/").filter(Boolean);
+      const folder = parts.length >= 2 ? parts[parts.length - 2] : "";
+      if (!available.has(lower)) available.set(lower, []);
+      available.get(lower).push({ name: f.name, size: f.size, folder });
+    }
+
+    let verified = 0;
+    let removed = 0;
+    for (const item of entries) {
+      if (!item.filename) continue;
+      const dotIdx = item.filename.lastIndexOf(".");
+      const base = (dotIdx > 0 ? item.filename.substring(0, dotIdx) : item.filename).toLowerCase();
+      const lowerExact = item.filename.toLowerCase();
+      const matchList = available.get(lowerExact) || available.get(`${base}.mp3`) || available.get(`${base}.m4a`);
+      if (matchList && matchList.length > 0) {
+        const hit = matchList[0];
+        verified++;
+        AppState.downloadedSongIds.add(item.songId);
+        if (item.downloadKey) AppState.downloadedSongIds.add(item.downloadKey);
+        AppState.downloadRecords[item.songId] = {
+          ...(AppState.downloadRecords[item.songId] || {}),
+          songId: item.songId,
+          downloadKey: item.downloadKey,
+          filename: hit.name,
+          folderName: hit.folder || item.folderName,
+          size: hit.size,
+          mode: "file_picker_verify",
+          verified: true,
+          lastVerifiedAt: Date.now()
+        };
+        _updateDownloadDOMForSong(item.songId, hit.name, (typeof getSongById === "function") ? getSongById(item.songId) : null);
+      } else {
+        removed++;
+        clearSongDownloaded(item.songId);
+      }
+    }
+
+    _persistDownloadState();
+    const summary = {
+      checked: entries.length,
+      verified,
+      removed,
+      unverified: 0,
+      mode: "file_picker_verify",
+      at: Date.now()
+    };
+    this._lastSummary = summary;
+    this._lastSyncAt = Date.now();
+    this._refreshSyncButtons();
+    return summary;
+  },
+
+  triggerInteractiveVerify() {
+    // 1. Desktop Chrome/Edge (or Chromium Android with showDirectoryPicker)
+    if (DownloadFolderManager.supportsDirectoryPicker()) {
+      if (DownloadFolderManager.rootDirHandle) {
+        return this.verifyAll({ silent: false, interactive: true });
+      }
+      return DownloadFolderManager.pickDownloadsFolder().then(h => {
+        if (h) return this.verifyAll({ silent: false, interactive: true });
+        return null;
+      });
+    }
+
+    // 2. Android / Mobile Browser Fallback: let user pick their Downloads folder locally (zero upload!)
+    if (typeof document === "undefined") return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const inp = document.createElement("input");
+      inp.type = "file";
+      inp.multiple = true;
+      inp.setAttribute("webkitdirectory", "");
+      inp.accept = "audio/*,.mp3,.m4a,.wav,.flac,.ogg,.aac,.opus";
+      inp.style.display = "none";
+      inp.onchange = () => {
+        const files = inp.files;
+        if (inp.parentNode) inp.parentNode.removeChild(inp);
+        if (!files || files.length === 0) {
+          showToast("ℹ️ No folder selected — download status unchanged.", "info");
+          resolve(null);
+          return;
+        }
+        const summary = this.verifyAgainstFileList(files);
+        if (summary.removed > 0) {
+          showToast(`🔄 Verified ${summary.checked} song(s): ${summary.verified} present, ${summary.removed} deleted file(s) cleared and ready to re-download!`, "success");
+        } else {
+          showToast(`✅ Verified ${summary.verified} of ${summary.checked} downloaded song(s) exist on your device!`, "success");
+        }
+        if (AppState.activeSection === "favourites") renderContent();
+        resolve(summary);
+      };
+      document.body.appendChild(inp);
+      inp.click();
+    });
+  },
+
+  async verifyAll({ silent = true, interactive = false } = {}) {
+    if (this._isSyncing) return this._lastSummary;
+    this._isSyncing = true;
+    this._lastSyncAt = Date.now();
+    try {
+      const entries = this._getTrackedEntries();
+      if (entries.length === 0) {
+        const emptySummary = { checked: 0, verified: 0, removed: 0, unverified: 0, mode: "none", at: Date.now() };
+        this._lastSummary = emptySummary;
+        if (!silent) showToast("ℹ️ No downloaded songs recorded yet.", "info");
+        return emptySummary;
+      }
+
+      let summary = null;
+
+      // Priority 1: Real FileSystemDirectoryHandle verification (Desktop Chrome/Edge + supported mobile)
+      if (DownloadFolderManager.rootDirHandle) {
+        summary = await this.verifyAgainstDirectoryHandle(DownloadFolderManager.rootDirHandle, entries, { interactive });
+      }
+
+      // Priority 2: Real Flask backend disk verification (when running with backend)
+      if ((!summary || summary.permissionDenied) && typeof API_BASE !== "undefined" && API_BASE) {
+        const backendRes = await this.verifyAgainstBackend(entries);
+        if (backendRes) summary = backendRes;
+      }
+
+      // Priority 3: Honest Sandbox Mode — browser cannot silently inspect Android Files app!
+      if (!summary || summary.permissionDenied) {
+        let changed = false;
+        for (const item of entries) {
+          const rec = AppState.downloadRecords[item.songId];
+          if (rec && rec.verified === true && (rec.mode === "browser_download" || rec.mode === "verified_legacy")) {
+            rec.verified = false;
+            changed = true;
+            _updateDownloadDOMForSong(item.songId, rec.filename || "Song", (typeof getSongById === "function") ? getSongById(item.songId) : null);
+          } else if (!rec) {
+            AppState.downloadRecords[item.songId] = {
+              songId: item.songId,
+              downloadKey: item.downloadKey,
+              filename: item.filename,
+              folderName: item.folderName,
+              size: 0,
+              savedAt: 0,
+              mode: "browser_download",
+              verified: false,
+              lastVerifiedAt: 0
+            };
+            changed = true;
+            _updateDownloadDOMForSong(item.songId, item.filename || "Song", (typeof getSongById === "function") ? getSongById(item.songId) : null);
+          }
+        }
+        if (changed) _persistDownloadState();
+        summary = {
+          checked: entries.length,
+          verified: 0,
+          removed: 0,
+          unverified: entries.length,
+          mode: summary && summary.permissionDenied ? "fs_handle_locked" : "sandbox_unverified",
+          at: Date.now()
+        };
+        if (!silent) {
+          if (summary.mode === "fs_handle_locked") {
+            showToast("⚠️ Folder permission needed to verify downloaded files. Tap Verify Downloads to grant read access.", "warning");
+          } else {
+            showToast("ℹ️ This browser cannot silently inspect your Files app. Tap 'Verify Downloads' and choose your Downloads folder to detect deleted files.", "info");
+          }
+        }
+      } else if (!silent) {
+        if (summary.removed > 0) {
+          showToast(`🔄 Synced: ${summary.removed} deleted file(s) cleared (${summary.verified} still on device).`, "success");
+        } else {
+          showToast(`✅ All ${summary.verified} downloaded file(s) verified on device!`, "success");
+        }
+      }
+
+      this._lastSummary = summary;
+      this._refreshSyncButtons();
+      return summary;
+    } finally {
+      this._isSyncing = false;
+    }
+  },
+
+  _refreshSyncButtons() {
+    if (typeof document === "undefined") return;
+    document.querySelectorAll(".verify-downloads-btn").forEach(btn => {
+      const s = this._lastSummary;
+      if (s && s.removed > 0) {
+        btn.title = `Last sync removed ${s.removed} deleted song(s). Tap to verify again.`;
+      } else if (s && s.mode === "fs_handle" && s.checked > 0) {
+        btn.title = `Synced with ${DownloadFolderManager.rootDirHandle ? DownloadFolderManager.rootDirHandle.name : "folder"}: ${s.verified} verified`;
+      } else if (s && s.mode === "sandbox_unverified") {
+        btn.title = "Browser cannot auto-inspect Files app — tap to verify your Downloads folder";
+      }
+    });
   }
-}
+};
 
 // ==========================================================================
 // ==========================================================================
@@ -4662,6 +5315,9 @@ function openCategoryPickerModal(song) {
         <button type="button" id="pickDownloadsFolderBtn" class="btn btn-pill" style="font-size:0.78rem;">
           📁 ${DownloadFolderManager.rootDirHandle ? `Folder: ${escapeHTML(DownloadFolderManager.rootDirHandle.name)}` : "Choose Downloads Folder (Desktop)"}
         </button>
+        <button type="button" id="modalVerifyDownloadsBtn" class="btn btn-pill verify-downloads-btn" style="font-size:0.78rem;">
+          🔄 Verify Downloads
+        </button>
         <button type="button" id="clearManualCatBtn" class="btn btn-pill" style="font-size:0.78rem;">Clear (Uncategorized)</button>
       </div>
     </div>
@@ -4702,7 +5358,17 @@ function openCategoryPickerModal(song) {
   if (folderBtn) {
     folderBtn.addEventListener("click", async () => {
       const h = await DownloadFolderManager.pickDownloadsFolder();
-      if (h) folderBtn.textContent = `📁 Folder: ${h.name}`;
+      if (h) {
+        folderBtn.textContent = `📁 Folder: ${h.name}`;
+        DownloadSyncManager.verifyAll({ silent: false, interactive: true });
+      }
+    });
+  }
+
+  const verifyBtn = document.getElementById("modalVerifyDownloadsBtn");
+  if (verifyBtn) {
+    verifyBtn.addEventListener("click", async () => {
+      await DownloadSyncManager.triggerInteractiveVerify();
     });
   }
 
@@ -5320,6 +5986,9 @@ function renderContent() {
                 </button>
               `;
             })()}
+            <button id="verifyFavsDownloadsBtn" class="btn btn-pill verify-downloads-btn" title="Check actual files on your device and clear any deleted songs">
+              🔄 Verify Downloads
+            </button>
             <button id="toggleFavSelectBtn" class="btn btn-pill ${AppState.favSelectMode ? 'active' : ''}">
               ${AppState.favSelectMode ? '✕ Exit Select' : '☑️ Select Mode'}
             </button>
@@ -5601,6 +6270,13 @@ function renderContent() {
         });
       }
 
+      const verifyFavsDownloadsBtn = document.getElementById("verifyFavsDownloadsBtn");
+      if (verifyFavsDownloadsBtn) {
+        verifyFavsDownloadsBtn.addEventListener("click", () => {
+          DownloadSyncManager.triggerInteractiveVerify();
+        });
+      }
+
       const toggleSelectBtn = document.getElementById("toggleFavSelectBtn");
       if (toggleSelectBtn) {
         toggleSelectBtn.addEventListener("click", () => {
@@ -5737,6 +6413,9 @@ function renderContent() {
                 <button id="downloadAllFavsBtn" class="download-all-btn" style="padding:6px 14px; font-size:0.78rem;" title="${escapeAttr(homeDlTitle)}">
                   ${homeDlText}
                 </button>
+                <button id="homeVerifyDownloadsBtn" class="btn btn-pill verify-downloads-btn" style="padding:6px 12px; font-size:0.76rem;" title="Verify downloaded files exist on device and clear deleted ones">
+                  🔄 Verify
+                </button>
               `;
             })()}
           </div>
@@ -5859,6 +6538,13 @@ function renderContent() {
     });
   }
 
+  const homeVerifyDownloadsBtn = document.getElementById("homeVerifyDownloadsBtn");
+  if (homeVerifyDownloadsBtn) {
+    homeVerifyDownloadsBtn.addEventListener("click", () => {
+      DownloadSyncManager.triggerInteractiveVerify();
+    });
+  }
+
   // Home Page Favourite Type Filter Dropdown
   const homeFavTypeSelect = document.getElementById("homeFavTypeSelect");
   if (homeFavTypeSelect) {
@@ -5955,22 +6641,9 @@ function createSongCardHTML(song) {
   else if (isThisPlaying) playIconText = "⏸";
 
   // Action Button: Download & Mobile Music App buttons enabled for all audio tracks
-  const isDownloaded = isSongDownloaded(song.id);
-  let dlControlHTML = "";
-  if (isDownloaded) {
-    dlControlHTML = `
-      <span class="download-status-badge already-downloaded" title="Already saved on your device">✓ Already Downloaded</span>
-      <button class="download-btn download-again-btn card-download-trigger card-download-again-trigger is-downloaded" data-id="${escapeAttr(song.id)}" data-force="true" title="Download ${escapeAttr(song.title)} again">
-        <span>🔄</span> Download Again
-      </button>
-    `;
-  } else {
-    dlControlHTML = `
-      <button class="download-btn card-download-trigger" data-id="${escapeAttr(song.id)}" title="Download ${escapeAttr(song.title)} MP3">
-        <span>⬇️</span> Download
-      </button>
-    `;
-  }
+  const dlStatus = getSongDownloadStatus(song);
+  const dlRec = getDownloadRecord(song);
+  const dlControlHTML = _buildCardDownloadGroupHTML(song.id, song.title, dlStatus, dlRec);
 
   let actionBtnHTML = `
     <div class="card-download-group" data-id="${escapeAttr(song.id)}">
@@ -7042,17 +7715,20 @@ function resetFeaturedDownloadButton(song = AppState.currentSong) {
   DOM.featuredDownloadBtn.disabled = false;
   DOM.featuredDownloadBtn.classList.remove("is-downloading");
 
-  const isDownloaded = song && isSongDownloaded(song);
-  if (isDownloaded) {
+  const dlStatus = song ? getSongDownloadStatus(song) : "none";
+  if (dlStatus === "verified" || dlStatus === "unverified") {
+    const isUnverified = dlStatus === "unverified";
     DOM.featuredDownloadBtn.classList.add("is-downloaded", "download-again-btn");
     DOM.featuredDownloadBtn.setAttribute("data-force", "true");
-    DOM.featuredDownloadBtn.title = `Already saved on your device: ${song.title || 'Song'} (Click to download again)`;
+    DOM.featuredDownloadBtn.title = isUnverified
+      ? `Saved earlier (unverified — browser cannot inspect Files app): ${song.title || 'Song'}. Click to download again.`
+      : `Verified on your device: ${song.title || 'Song'} (Click to download again)`;
     DOM.featuredDownloadBtn.innerHTML = `
-      <span class="btn-dl-icon" style="color: #60a5fa;">🔄</span>
+      <span class="btn-dl-icon" style="color: ${isUnverified ? '#fbbf24' : '#60a5fa'};">🔄</span>
       <div class="btn-dl-text-wrap">
-        <span class="btn-dl-status-tag" style="font-size:0.72rem;color:#86efac;font-weight:700;">✓ Already Downloaded</span>
+        <span class="btn-dl-status-tag" style="font-size:0.72rem;color:${isUnverified ? '#fcd34d' : '#86efac'};font-weight:700;">${isUnverified ? '⏳ Unverified' : '✓ Already Downloaded'}</span>
         <span class="btn-dl-title">Download Again</span>
-        <span id="featuredDlBitrateSub" class="btn-dl-sub">Save another copy to device</span>
+        <span id="featuredDlBitrateSub" class="btn-dl-sub">${isUnverified ? 'Tap Verify to check Files app' : 'Save another copy to device'}</span>
       </div>
     `;
     DOM.featuredDlBitrateSub = document.getElementById("featuredDlBitrateSub");
@@ -7084,12 +7760,14 @@ function resetPlayerDownloadButton(song = AppState.currentSong) {
   DOM.playerDownloadBtn.style.display = "inline-flex";
   DOM.playerDownloadBtn.disabled = false;
   DOM.playerDownloadBtn.classList.remove("is-downloading");
-  const isDownloaded = song && isSongDownloaded(song);
-  if (isDownloaded) {
+  const dlStatus = song ? getSongDownloadStatus(song) : "none";
+  if (dlStatus === "verified" || dlStatus === "unverified") {
     DOM.playerDownloadBtn.classList.add("is-downloaded", "download-again-btn");
     DOM.playerDownloadBtn.setAttribute("data-force", "true");
     DOM.playerDownloadBtn.innerHTML = `<span>🔄</span> Download Again`;
-    DOM.playerDownloadBtn.title = (song && song.title) ? `Already Downloaded: ${song.title} (Click to download again)` : "Already Downloaded - Click to download again";
+    DOM.playerDownloadBtn.title = dlStatus === "unverified"
+      ? `Unverified in Files app: ${song.title || 'Song'} (Click to download again)`
+      : `Already Downloaded: ${song.title || 'Song'} (Click to download again)`;
   } else {
     DOM.playerDownloadBtn.classList.remove("is-downloaded", "download-again-btn");
     if (typeof DOM.playerDownloadBtn.removeAttribute === "function") DOM.playerDownloadBtn.removeAttribute("data-force");
@@ -7103,12 +7781,14 @@ function resetFullscreenDownloadButton(song = AppState.currentSong) {
   if (!fsDlBtn) return;
   fsDlBtn.disabled = false;
   fsDlBtn.classList.remove("is-downloading");
-  const isDownloaded = song && isSongDownloaded(song);
-  if (isDownloaded) {
+  const dlStatus = song ? getSongDownloadStatus(song) : "none";
+  if (dlStatus === "verified" || dlStatus === "unverified") {
     fsDlBtn.classList.add("is-downloaded", "download-again-btn");
     fsDlBtn.setAttribute("data-force", "true");
     fsDlBtn.innerHTML = `🔄`;
-    fsDlBtn.title = (song && song.title) ? `Already Downloaded: ${song.title} (Click to download again)` : "Already Downloaded - Download Again";
+    fsDlBtn.title = dlStatus === "unverified"
+      ? `Unverified in Files app: ${song.title || 'Song'} (Click to download again)`
+      : `Already Downloaded: ${song.title || 'Song'} (Click to download again)`;
   } else {
     fsDlBtn.classList.remove("is-downloaded", "download-again-btn");
     if (typeof fsDlBtn.removeAttribute === "function") fsDlBtn.removeAttribute("data-force");
@@ -7408,7 +8088,9 @@ const DownloadManager = {
     );
 
     // If the song is already downloaded and is NOT a force/Download-Again request:
-    if (!isForce && isSongDownloaded(song)) {
+    // ONLY skip when verified to actually exist on device (never block re-download of unverified/deleted files!)
+    const currentStatus = getSongDownloadStatus(song);
+    if (!isForce && currentStatus === "verified") {
       if (triggerBtn) {
         triggerBtn.classList.add("is-downloaded", "download-again-btn", "card-download-again-trigger");
         triggerBtn.setAttribute("data-force", "true");
@@ -7460,8 +8142,13 @@ const DownloadManager = {
       return downloadFavouritesSequentially(uniqueSongs, label, force);
     }
 
-    // Incremental batch filtering: Never re-download songs already on device to avoid Chrome duplicate prompt!
-    const newSongsToDownload = force ? uniqueSongs : uniqueSongs.filter(s => !isSongDownloaded(s));
+    // Real-time sync check before skipping already-downloaded files when folder access is connected
+    if (!force && DownloadFolderManager.rootDirHandle && typeof DownloadSyncManager !== "undefined") {
+      await DownloadSyncManager.verifyAll({ silent: true, interactive: false });
+    }
+
+    // Incremental batch filtering: only skip songs verified as existing on device!
+    const newSongsToDownload = force ? uniqueSongs : uniqueSongs.filter(s => getSongDownloadStatus(s) !== "verified");
     const alreadySavedCount = uniqueSongs.length - newSongsToDownload.length;
 
     if (newSongsToDownload.length === 0 && uniqueSongs.length > 0) {
@@ -7714,12 +8401,18 @@ const DownloadManager = {
 
       // 4. Status notifications & Direct 1-Tap Save Action (Overcomes Android Chrome silent block on subsequent downloads)
       if (downloadedSuccessfully) {
-        markSongDownloaded(song);
+        const savedMeta = this.lastPreparedDownload || {};
+        const wasDirectFsSave = Boolean(savedMeta.fullPath && DownloadFolderManager.rootDirHandle && !localBlobUrl);
+        markSongDownloaded(song, {
+          filename: savedMeta.filename || `${safeFilename}.m4a`,
+          folderName: savedMeta.folderName || ManualCategoryManager.getFolderName(song),
+          size: savedMeta.blob ? (savedMeta.blob.size || 0) : 0,
+          mode: wasDirectFsSave ? "fs_handle" : "browser_download",
+          verified: wasDirectFsSave
+        });
         this.downloadsCountInSession = (this.downloadsCountInSession || 0) + 1;
-        const folderInfo = (this.lastPreparedDownload && this.lastPreparedDownload.folderName)
-          ? this.lastPreparedDownload.folderName
-          : ManualCategoryManager.getFolderName(song);
-        const alreadySavedDirectly = this.lastPreparedDownload && this.lastPreparedDownload.fullPath && DownloadFolderManager.rootDirHandle && !localBlobUrl;
+        const folderInfo = savedMeta.folderName || ManualCategoryManager.getFolderName(song);
+        const alreadySavedDirectly = wasDirectFsSave;
         if (alreadySavedDirectly) {
           // Already toasted exact saved path!
         } else if (isBatch && batchIndex === batchTotal) {
@@ -8950,14 +9643,19 @@ async function downloadFavouritesSequentially(songsToDownload, label = "Favourit
   const trackSaveArea = document.getElementById("favCurrentTrackSaveArea");
   const cancelBtn = document.getElementById("cancelFavDownloadBtn");
 
-  // Separate songs into already downloaded vs newly added songs (incremental check for favourite downloads)
+  // Real-time sync check before skipping already-downloaded favourites
+  if (!forceRedownloadAll && DownloadFolderManager.rootDirHandle && typeof DownloadSyncManager !== "undefined") {
+    await DownloadSyncManager.verifyAll({ silent: true, interactive: false });
+  }
+
+  // Separate songs into verified already downloaded vs newly added/deleted/unverified songs
   const isIncrementalCheck = !forceRedownloadAll && (
     label === "Favourite Songs" ||
     label === "Selected Favourites" ||
     (AppState.activeSection === "favourites" && AppState.favourites.length > 0 && !label.includes("Test") && !label.includes("Retry"))
   );
-  const alreadyDownloadedSongs = isIncrementalCheck ? uniqueSongs.filter(s => isSongDownloaded(s.id)) : [];
-  const newSongsToDownload = isIncrementalCheck ? uniqueSongs.filter(s => !isSongDownloaded(s.id)) : uniqueSongs;
+  const alreadyDownloadedSongs = isIncrementalCheck ? uniqueSongs.filter(s => getSongDownloadStatus(s.id) === "verified") : [];
+  const newSongsToDownload = isIncrementalCheck ? uniqueSongs.filter(s => getSongDownloadStatus(s.id) !== "verified") : uniqueSongs;
 
   // Requirement: If all favourite songs are already downloaded, DO NOT re-download old songs and DO NOT prompt "download again"
   if (newSongsToDownload.length === 0 && uniqueSongs.length > 0) {
@@ -10106,6 +10804,10 @@ if (typeof window !== "undefined") {
   window.DownloadFolderManager = DownloadFolderManager;
   window.openCategoryPickerModal = openCategoryPickerModal;
   window.isSongDownloaded = isSongDownloaded;
+  window.getSongDownloadStatus = getSongDownloadStatus;
+  window.getDownloadRecord = getDownloadRecord;
+  window.clearSongDownloaded = clearSongDownloaded;
+  window.DownloadSyncManager = DownloadSyncManager;
   window.getSongDownloadCount = getSongDownloadCount;
   window.markSongDownloaded = markSongDownloaded;
   window.renderFavTypeOptionsHTML = renderFavTypeOptionsHTML;

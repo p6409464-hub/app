@@ -14,7 +14,7 @@
   "use strict";
 
   const DB_NAME = "PraneshMusicHubDB";
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
 
   // In-memory fallback for environments without IndexedDB (e.g. Node.js unit tests)
   const MemoryStore = {
@@ -23,7 +23,8 @@
     import_history: [],
     import_queue: new Map(),
     duplicates_log: [],
-    failed_imports: []
+    failed_imports: [],
+    settings: new Map()
   };
 
   class MusicDBManager {
@@ -83,6 +84,11 @@
             // 6. Failed Imports Log
             if (!db.objectStoreNames.contains("failed_imports")) {
               db.createObjectStore("failed_imports", { keyPath: "id", autoIncrement: true });
+            }
+
+            // 7. Persistent App Settings & Directory Handles (v2)
+            if (!db.objectStoreNames.contains("settings")) {
+              db.createObjectStore("settings", { keyPath: "key" });
             }
           };
 
@@ -526,6 +532,68 @@
         try {
           const tx = this.db.transaction("import_queue", "readwrite");
           tx.objectStore("import_queue").delete(queueId);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    // =========================================================================
+    // Persistent App Settings & FileSystemDirectoryHandle Store (v2)
+    // =========================================================================
+
+    async putSetting(key, value) {
+      if (!key) return false;
+      await this.init();
+      const record = { key: String(key), value, updatedAt: Date.now() };
+      if (!this.db || !this.db.objectStoreNames.contains("settings")) {
+        MemoryStore.settings.set(String(key), record);
+        return true;
+      }
+      return new Promise((resolve) => {
+        try {
+          const tx = this.db.transaction("settings", "readwrite");
+          const req = tx.objectStore("settings").put(record);
+          req.onsuccess = () => resolve(true);
+          req.onerror = () => resolve(false);
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    async getSetting(key) {
+      if (!key) return null;
+      await this.init();
+      if (!this.db || !this.db.objectStoreNames.contains("settings")) {
+        const item = MemoryStore.settings.get(String(key));
+        return item ? item.value : null;
+      }
+      return new Promise((resolve) => {
+        try {
+          const tx = this.db.transaction("settings", "readonly");
+          const req = tx.objectStore("settings").get(String(key));
+          req.onsuccess = () => resolve(req.result ? req.result.value : null);
+          req.onerror = () => resolve(null);
+        } catch (_) {
+          resolve(null);
+        }
+      });
+    }
+
+    async deleteSetting(key) {
+      if (!key) return false;
+      await this.init();
+      if (!this.db || !this.db.objectStoreNames.contains("settings")) {
+        MemoryStore.settings.delete(String(key));
+        return true;
+      }
+      return new Promise((resolve) => {
+        try {
+          const tx = this.db.transaction("settings", "readwrite");
+          tx.objectStore("settings").delete(String(key));
           tx.oncomplete = () => resolve(true);
           tx.onerror = () => resolve(false);
         } catch (_) {
