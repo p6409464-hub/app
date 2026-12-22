@@ -7,7 +7,7 @@
   <title>Pranesh Music Hub - Modern Dark Music Experience</title>
   <meta name="description" content="Stream and directly download Tamil, Telugu, Hindi, Malayalam, Kannada, English and global hits in an ad-free ultra-modern dark theme." />
   <link rel="icon" type="image/png" href="static/images/pmh_logo_transparent.png" />
-  <link rel="stylesheet" href="static/css/style.css?v=4.5.0" />
+  <link rel="stylesheet" href="static/css/style.css?v=4.6.0" />
   <!-- Google Fonts: Inter -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -63,6 +63,14 @@
 
       <button id="openImportCenterBtn" class="btn btn-pill import-center-nav-btn" title="Open Multi-Source Indian Music Import Center">
         <span>⚡</span> <span class="hide-mobile">Import Center</span>
+      </button>
+
+      <button id="openPlaylistsBtn" class="btn btn-pill playlists-nav-btn" title="Manage Named Playlists &amp; Folder Downloads">
+        <span>📂</span> <span class="hide-mobile">Playlists</span>
+      </button>
+
+      <button id="openSettingsBtn" class="btn btn-pill settings-nav-btn" title="Usage Duration, Limits, Base &amp; App Settings">
+        <span>⚙️</span> <span class="hide-mobile">Settings</span>
       </button>
 
       <button id="openPlayerNavBtn" class="btn btn-open-player" title="Open / Scroll to Player">
@@ -508,7 +516,6 @@
           <option value="fusion">✨ Fusion</option>
           <option value="independent_album">💿 Independent Album</option>
           <option value="film_album">🎬 Film Album</option>
-          <option value="needs_verification">❓ Needs Verification</option>
         </select>
       </div>
 
@@ -1136,14 +1143,189 @@
     </div>
   </div>
 
+  <!-- Settings, Limits & Playback-Duration Usage Modal -->
+  <div id="settingsUsageModal" class="eq-modal settings-usage-modal" style="display: none;" role="dialog" aria-modal="true" aria-label="Settings and Usage">
+    <div class="eq-dialog settings-dialog">
+      <div class="eq-header">
+        <div class="eq-title-wrap">
+          <span class="eq-icon">⚙️</span>
+          <h3>Settings, Base &amp; Listening Usage</h3>
+        </div>
+        <button id="closeSettingsBtn" class="modal-close-btn" title="Close Settings">✕</button>
+      </div>
+
+      <!-- Live Playback-Duration Usage Metrics (Strictly in Seconds) -->
+      <div class="settings-section-block">
+        <div class="settings-section-title">⏱️ Actual Playback Usage (Calculated in Seconds)</div>
+        <p class="settings-hint">Tracks real listening time only — paused time, seeks, and duplicate events are excluded.</p>
+        <div class="usage-kpi-grid">
+          <div class="usage-kpi-card">
+            <span class="usage-kpi-val" id="usageTotalSeconds">0s</span>
+            <span class="usage-kpi-lbl">Total Usage (sec)</span>
+          </div>
+          <div class="usage-kpi-card">
+            <span class="usage-kpi-val" id="usageTodaySeconds">0s</span>
+            <span class="usage-kpi-lbl">Today Usage (sec)</span>
+          </div>
+          <div class="usage-kpi-card">
+            <span class="usage-kpi-val" id="usageSessionSeconds">0s</span>
+            <span class="usage-kpi-lbl">Current Track (sec)</span>
+          </div>
+          <div class="usage-kpi-card">
+            <span class="usage-kpi-val" id="usageRemainingSeconds">3600s</span>
+            <span class="usage-kpi-lbl">Remaining (Base + Limit − Today)</span>
+          </div>
+        </div>
+        <div class="usage-bar-track">
+          <div id="usageProgressBar" class="usage-bar-fill" style="width: 0%;"></div>
+        </div>
+        <div class="usage-bar-meta">
+          <span id="usageLiveStateText">Idle (not counting)</span>
+          <span id="usageEffectiveCapacityText">Capacity: 3600s</span>
+        </div>
+      </div>
+
+      <!-- Adjustable Numerical Controls: Base, Limit, Manual Usage, App Capacity -->
+      <div class="settings-section-block">
+        <div class="settings-section-title">🎛️ Adjustable Numerical Settings</div>
+
+        <div class="setting-adjust-row">
+          <div class="setting-meta">
+            <strong>Base Listening Allowance (sec)</strong>
+            <span>Bonus base seconds added to daily capacity</span>
+          </div>
+          <div class="setting-stepper">
+            <button type="button" class="stepper-btn" data-setting="baseSeconds" data-delta="-60">−60s</button>
+            <input type="number" id="settingBaseSeconds" class="stepper-input" min="0" step="10" value="0" />
+            <button type="button" class="stepper-btn" data-setting="baseSeconds" data-delta="60">+60s</button>
+          </div>
+        </div>
+
+        <div class="setting-adjust-row">
+          <div class="setting-meta">
+            <strong>Daily Listening Limit (sec)</strong>
+            <span>Set 0 for unlimited daily playback</span>
+          </div>
+          <div class="setting-stepper">
+            <button type="button" class="stepper-btn" data-setting="dailyLimitSeconds" data-delta="-300">−300s</button>
+            <input type="number" id="settingDailyLimitSeconds" class="stepper-input" min="0" step="30" value="3600" />
+            <button type="button" class="stepper-btn" data-setting="dailyLimitSeconds" data-delta="300">+300s</button>
+          </div>
+        </div>
+
+        <div class="setting-adjust-row">
+          <div class="setting-meta">
+            <strong>Manual Today Usage Adjustment (sec)</strong>
+            <span>Increase or decrease today's recorded seconds</span>
+          </div>
+          <div class="setting-stepper">
+            <button type="button" class="stepper-btn" data-adjust-usage="-60">−60s</button>
+            <input type="number" id="settingTodayUsageInput" class="stepper-input" min="0" step="10" value="0" />
+            <button type="button" class="stepper-btn" data-adjust-usage="60">+60s</button>
+          </div>
+        </div>
+
+        <div class="setting-adjust-row">
+          <div class="setting-meta">
+            <strong>Batch Download Limit (songs)</strong>
+            <span>Max songs queued per Download All action</span>
+          </div>
+          <div class="setting-stepper">
+            <button type="button" class="stepper-btn" data-setting="batchDownloadLimit" data-delta="-10">−10</button>
+            <input type="number" id="settingBatchDownloadLimit" class="stepper-input" min="1" max="500" step="5" value="50" />
+            <button type="button" class="stepper-btn" data-setting="batchDownloadLimit" data-delta="10">+10</button>
+          </div>
+        </div>
+
+        <div class="setting-adjust-row">
+          <div class="setting-meta">
+            <strong>Songs Per Page</strong>
+            <span>Controls catalogue pagination size</span>
+          </div>
+          <div class="setting-stepper">
+            <button type="button" class="stepper-btn" data-setting="pageSize" data-delta="-6">−6</button>
+            <input type="number" id="settingPageSize" class="stepper-input" min="6" max="120" step="6" value="24" />
+            <button type="button" class="stepper-btn" data-setting="pageSize" data-delta="6">+6</button>
+          </div>
+        </div>
+
+        <div class="setting-adjust-row">
+          <div class="setting-meta">
+            <strong>IndexedDB Sync Limit (tracks)</strong>
+            <span>Max tracks synced by Admin Force Sync</span>
+          </div>
+          <div class="setting-stepper">
+            <button type="button" class="stepper-btn" data-setting="dbSyncLimit" data-delta="-1000">−1k</button>
+            <input type="number" id="settingDbSyncLimit" class="stepper-input" min="100" max="100000" step="500" value="5000" />
+            <button type="button" class="stepper-btn" data-setting="dbSyncLimit" data-delta="1000">+1k</button>
+          </div>
+        </div>
+
+        <div class="setting-adjust-row">
+          <div class="setting-meta">
+            <strong>Download Quality (kbps)</strong>
+            <span>Applies to new audio downloads</span>
+          </div>
+          <div class="setting-stepper">
+            <select id="settingDownloadQuality" class="fav-type-select" style="padding:6px 10px; font-size:0.82rem;">
+              <option value="48">48 kbps (&lt; 2MB Ultra-Light)</option>
+              <option value="96">96 kbps (Eco)</option>
+              <option value="160">160 kbps (Standard)</option>
+              <option value="320">320 kbps (Studio Master)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- Recent Playback Usage History -->
+      <div class="settings-section-block">
+        <div class="settings-section-header-row">
+          <div class="settings-section-title" style="margin:0;">📜 Recent Listening History</div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" id="resetTodayUsageBtn" class="btn btn-pill" style="font-size:0.74rem; padding:4px 10px;">Reset Today</button>
+            <button type="button" id="resetAllUsageBtn" class="btn btn-pill" style="font-size:0.74rem; padding:4px 10px; color:#fca5a5;">Reset All Usage</button>
+          </div>
+        </div>
+        <div id="usageHistoryList" class="usage-history-list">
+          <div class="tab-empty-msg">No playback seconds recorded yet. Play a song to begin tracking!</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Named Playlists & Exact-Folder Download Sync Modal -->
+  <div id="playlistsManagerModal" class="eq-modal playlists-manager-modal" style="display: none;" role="dialog" aria-modal="true" aria-label="Playlists Manager">
+    <div class="eq-dialog settings-dialog">
+      <div class="eq-header">
+        <div class="eq-title-wrap">
+          <span class="eq-icon">📂</span>
+          <h3>My Playlists &amp; Folder Sync</h3>
+        </div>
+        <button id="closePlaylistsModalBtn" class="modal-close-btn" title="Close Playlists">✕</button>
+      </div>
+      <p class="settings-hint">Each playlist downloads into its exact folder name (e.g. <strong>Downloads/My Playlist/</strong>). Verify syncs real device files and clears deleted songs.</p>
+      <div class="manual-cat-custom-row" style="margin-bottom:12px;">
+        <input type="text" id="newPlaylistNameInput" class="manual-cat-input" placeholder="Create playlist (e.g. Road Trip Hits)..." maxlength="60" autocomplete="off" />
+        <button type="button" id="createPlaylistBtn" class="btn btn-primary" style="padding:8px 14px; font-size:0.82rem;">+ Create</button>
+      </div>
+      <div class="manual-cat-footer" style="margin-bottom:10px; padding-top:0; border-top:none;">
+        <button type="button" id="playlistsVerifyDownloadsBtn" class="btn btn-pill verify-downloads-btn" style="font-size:0.78rem;">🔄 Verify Device Files</button>
+        <button type="button" id="playlistsPickFolderBtn" class="btn btn-pill" style="font-size:0.78rem;">📁 Choose Downloads Folder</button>
+      </div>
+      <div id="playlistsManagerList" class="playlists-manager-list">
+        <div class="tab-empty-msg">No playlists created yet.</div>
+      </div>
+    </div>
+  </div>
+
   <!-- Hidden file input for Favourites JSON Import -->
   <input type="file" id="favImportInput" accept=".json" style="display: none;" />
 
   <!-- JavaScript Application Logic -->
-  <script src="static/js/db.js?v=4.5.0"></script>
-  <script src="static/js/import_engine.js?v=4.4.0"></script>
+  <script src="static/js/db.js?v=4.6.0"></script>
+  <script src="static/js/import_engine.js?v=4.6.0"></script>
   <script src="static/js/indian_massive_catalogue.js?v=4.3.0"></script>
   <script src="static/js/songs_data.js?v=4.3.0"></script>
-  <script src="static/js/app.js?v=4.5.0"></script>
+  <script src="static/js/app.js?v=4.6.0"></script>
 </body>
 </html>

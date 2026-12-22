@@ -124,7 +124,7 @@ const AppState = {
   activeAlbum: "all",
   activeType: "all",
   currentPage: 1,        // Active pagination page
-  pageSize: 24,          // Number of tracks per page chunk
+  pageSize: safeGetStorage("pranesh_hub_settings", { pageSize: 24 }).pageSize || 24, // Adjustable via Settings
   favourites: safeGetStorage("pranesh_hub_favs", []),
   downloadedSongIds: new Set(safeGetStorage("pranesh_hub_downloaded_ids", [])),
   downloadCounts: safeGetStorage("pranesh_hub_download_counts", {}),
@@ -361,9 +361,13 @@ function initializeApp() {
   if (appInitialized) return;
   appInitialized = true;
   refreshDOMElements();
+  if (typeof SettingsManager !== "undefined") SettingsManager.init();
+  if (typeof UsageTracker !== "undefined") UsageTracker.init();
+  if (typeof PlaylistManager !== "undefined") PlaylistManager.init();
   setupEventListeners();
   loadCatalogue();
   updateDownloadQualityUI();
+  refreshCategoryFilterDropdowns();
   if (typeof DownloadSyncManager !== "undefined" && typeof DownloadSyncManager.init === "function") {
     DownloadSyncManager.init();
   }
@@ -797,7 +801,7 @@ function setupEventListeners() {
     });
   });
 
-  // Audio Player Event Listeners
+  // Audio Player Event Listeners (deduplicated — single handler per lifecycle event for mobile speed & exact UsageTracker seconds)
   audioPlayer.addEventListener("loadstart", () => {
     AppState.isLoading = true;
     if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏳";
@@ -806,56 +810,14 @@ function setupEventListeners() {
 
   audioPlayer.addEventListener("waiting", () => {
     AppState.isLoading = true;
-    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏳";
-    updatePlayingCardHighlight();
-  });
-
-  audioPlayer.addEventListener("canplay", () => {
-    AppState.isLoading = false;
-    if (AppState.isPlaying && DOM.playPauseIcon) {
-      DOM.playPauseIcon.textContent = "⏸";
-    }
-  });
-
-  audioPlayer.addEventListener("playing", () => {
-    AppState.isLoading = false;
-    AppState.isPlaying = true;
-    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏸";
-    updatePlayingCardHighlight();
-  });
-
-  audioPlayer.addEventListener("pause", () => {
-    AppState.isPlaying = false;
-    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "▶";
-    updatePlayingCardHighlight();
-  });
-
-  audioPlayer.addEventListener("timeupdate", updateSeekbar);
-
-  audioPlayer.addEventListener("loadedmetadata", () => {
-    if (DOM.durationTimeEl) {
-      DOM.durationTimeEl.textContent = formatTime(audioPlayer.duration || 0);
-    }
-  });
-
-  audioPlayer.addEventListener("ended", handleTrackEnded);
-
-  audioPlayer.addEventListener("playing", () => {
-    AppState.consecutivePlaybackErrors = 0;
-    AppState.isLoading = false;
-    AppState.isPlaying = true;
-    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏸";
-    if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "⏸";
-    if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "NOW PLAYING";
-    if (DOM.featuredSoundwave) DOM.featuredSoundwave.classList.add("playing");
-    updatePlayingCardHighlight();
-    renderPlaylistDrawer();
-  });
-
-  audioPlayer.addEventListener("waiting", () => {
-    AppState.isLoading = true;
+    if (typeof UsageTracker !== "undefined") UsageTracker.pause("waiting");
     if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏳";
     if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "BUFFERING...";
+    updatePlayingCardHighlight();
+  });
+
+  audioPlayer.addEventListener("stalled", () => {
+    if (typeof UsageTracker !== "undefined") UsageTracker.pause("stalled");
   });
 
   audioPlayer.addEventListener("canplay", () => {
@@ -867,7 +829,55 @@ function setupEventListeners() {
     }
   });
 
+  audioPlayer.addEventListener("playing", () => {
+    AppState.consecutivePlaybackErrors = 0;
+    AppState.isLoading = false;
+    AppState.isPlaying = true;
+    if (typeof UsageTracker !== "undefined") UsageTracker.start(AppState.currentSong, audioPlayer.currentTime || 0);
+    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "⏸";
+    if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "⏸";
+    if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "NOW PLAYING";
+    if (DOM.featuredSoundwave) DOM.featuredSoundwave.classList.add("playing");
+    updatePlayingCardHighlight();
+    renderPlaylistDrawer();
+  });
+
+  audioPlayer.addEventListener("pause", () => {
+    AppState.isPlaying = false;
+    if (typeof UsageTracker !== "undefined") UsageTracker.pause("pause", audioPlayer.currentTime || 0);
+    if (DOM.playPauseIcon) DOM.playPauseIcon.textContent = "▶";
+    if (DOM.featuredPlayIcon) DOM.featuredPlayIcon.textContent = "▶";
+    if (DOM.featuredPlayerStatus) DOM.featuredPlayerStatus.textContent = "PAUSED";
+    if (DOM.featuredSoundwave) DOM.featuredSoundwave.classList.remove("playing");
+    updatePlayingCardHighlight();
+  });
+
+  audioPlayer.addEventListener("seeking", () => {
+    if (typeof UsageTracker !== "undefined") UsageTracker.onSeeking(audioPlayer.currentTime || 0);
+  });
+
+  audioPlayer.addEventListener("seeked", () => {
+    if (typeof UsageTracker !== "undefined") UsageTracker.onSeeked(audioPlayer.currentTime || 0);
+  });
+
+  audioPlayer.addEventListener("timeupdate", () => {
+    updateSeekbar();
+    if (typeof UsageTracker !== "undefined") UsageTracker.onTimeUpdate(audioPlayer.currentTime || 0);
+  });
+
+  audioPlayer.addEventListener("loadedmetadata", () => {
+    if (DOM.durationTimeEl) {
+      DOM.durationTimeEl.textContent = formatTime(audioPlayer.duration || 0);
+    }
+  });
+
+  audioPlayer.addEventListener("ended", () => {
+    if (typeof UsageTracker !== "undefined") UsageTracker.stop("ended", audioPlayer.currentTime || 0);
+    handleTrackEnded();
+  });
+
   audioPlayer.addEventListener("error", (e) => {
+    if (typeof UsageTracker !== "undefined") UsageTracker.stop("error", audioPlayer.currentTime || 0);
     handleAudioPlaybackError(AppState.currentSong, e);
   });
 
@@ -894,13 +904,7 @@ function setupEventListeners() {
     });
   }
 
-  if (DOM.repeatBtn) {
-    DOM.repeatBtn.addEventListener("click", () => {
-      AppState.isRepeat = !AppState.isRepeat;
-      DOM.repeatBtn.classList.toggle("active", AppState.isRepeat);
-      showToast(AppState.isRepeat ? "🔁 Repeat Enabled" : "Repeat Disabled");
-    });
-  }
+  // Repeat buttons are handled exclusively by cycleRepeatMode() (removed duplicate conflicting handler!)
 
   // Volume Controls
   const featuredVol = document.getElementById("featuredVolSlider");
@@ -989,14 +993,7 @@ function setupEventListeners() {
     });
   }
 
-  if (DOM.featuredRepeatBtn) {
-    DOM.featuredRepeatBtn.addEventListener("click", () => {
-      AppState.isRepeat = !AppState.isRepeat;
-      if (DOM.repeatBtn) DOM.repeatBtn.classList.toggle("active", AppState.isRepeat);
-      DOM.featuredRepeatBtn.classList.toggle("active", AppState.isRepeat);
-      showToast(AppState.isRepeat ? "🔁 Repeat Enabled" : "Repeat Disabled");
-    });
-  }
+  // Featured repeat button is handled exclusively by cycleRepeatMode() (removed duplicate conflicting handler!)
 
   if (DOM.featuredFavBtn) {
     DOM.featuredFavBtn.addEventListener("click", () => {
@@ -1049,6 +1046,135 @@ function setupEventListeners() {
     DOM.featuredMusicAppBtn.addEventListener("click", () => {
       if (AppState.currentSong) {
         handleOpenInMobileMusicApp(AppState.currentSong);
+      }
+    });
+  }
+
+  // Download Options / Settings & Usage Modal + Playlists Manager Modal
+  const openSettingsBtn = document.getElementById("openSettingsBtn");
+  const closeSettingsBtn = document.getElementById("closeSettingsBtn");
+  const settingsModal = document.getElementById("settingsUsageModal");
+  if (openSettingsBtn) openSettingsBtn.addEventListener("click", openSettingsModal);
+  if (closeSettingsBtn && settingsModal) {
+    closeSettingsBtn.addEventListener("click", () => { settingsModal.style.display = "none"; });
+  }
+  if (settingsModal) {
+    settingsModal.addEventListener("click", (e) => {
+      if (e.target === settingsModal) settingsModal.style.display = "none";
+    });
+    settingsModal.querySelectorAll(".stepper-btn[data-setting]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.setting;
+        const delta = Number(btn.dataset.delta || 0);
+        const val = SettingsManager.adjust(key, delta);
+        const inputMap = {
+          baseSeconds: "settingBaseSeconds",
+          dailyLimitSeconds: "settingDailyLimitSeconds",
+          batchDownloadLimit: "settingBatchDownloadLimit",
+          pageSize: "settingPageSize",
+          dbSyncLimit: "settingDbSyncLimit"
+        };
+        const inp = document.getElementById(inputMap[key]);
+        if (inp) inp.value = val;
+        if (key === "pageSize") renderContent();
+      });
+    });
+    settingsModal.querySelectorAll(".stepper-btn[data-adjust-usage]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const delta = Number(btn.dataset.adjustUsage || 0);
+        UsageTracker.adjustTodaySeconds(delta);
+      });
+    });
+    [
+      ["settingBaseSeconds", "baseSeconds"],
+      ["settingDailyLimitSeconds", "dailyLimitSeconds"],
+      ["settingBatchDownloadLimit", "batchDownloadLimit"],
+      ["settingPageSize", "pageSize"],
+      ["settingDbSyncLimit", "dbSyncLimit"]
+    ].forEach(([id, key]) => {
+      const inp = document.getElementById(id);
+      if (inp) {
+        inp.addEventListener("change", () => {
+          const val = SettingsManager.set(key, inp.value);
+          inp.value = val;
+          if (key === "pageSize") renderContent();
+        });
+      }
+    });
+    const todayUsageInp = document.getElementById("settingTodayUsageInput");
+    if (todayUsageInp) {
+      todayUsageInp.addEventListener("change", () => {
+        const val = UsageTracker.setTodaySeconds(todayUsageInp.value);
+        todayUsageInp.value = val;
+      });
+    }
+    const qSel = document.getElementById("settingDownloadQuality");
+    if (qSel) {
+      qSel.addEventListener("change", () => {
+        if (typeof setDownloadQuality === "function") setDownloadQuality(qSel.value);
+      });
+    }
+    const resetTodayBtn = document.getElementById("resetTodayUsageBtn");
+    if (resetTodayBtn) {
+      resetTodayBtn.addEventListener("click", () => {
+        UsageTracker.resetToday();
+        showToast("🔄 Today's playback usage reset to 0s.", "info");
+      });
+    }
+    const resetAllBtn = document.getElementById("resetAllUsageBtn");
+    if (resetAllBtn) {
+      resetAllBtn.addEventListener("click", () => {
+        UsageTracker.resetAll();
+        showToast("🗑️ All playback usage history cleared.", "info");
+      });
+    }
+  }
+
+  const openPlaylistsBtn = document.getElementById("openPlaylistsBtn");
+  const closePlaylistsBtn = document.getElementById("closePlaylistsModalBtn");
+  const playlistsModal = document.getElementById("playlistsManagerModal");
+  if (openPlaylistsBtn) openPlaylistsBtn.addEventListener("click", openPlaylistsModal);
+  if (closePlaylistsBtn && playlistsModal) {
+    closePlaylistsBtn.addEventListener("click", () => { playlistsModal.style.display = "none"; });
+  }
+  if (playlistsModal) {
+    playlistsModal.addEventListener("click", (e) => {
+      if (e.target === playlistsModal) playlistsModal.style.display = "none";
+    });
+  }
+  const createPlBtn = document.getElementById("createPlaylistBtn");
+  const newPlInput = document.getElementById("newPlaylistNameInput");
+  if (createPlBtn && newPlInput) {
+    const doCreatePl = () => {
+      const name = newPlInput.value.trim();
+      if (!name) { showToast("⚠️ Enter a playlist name.", "warning"); return; }
+      const pl = PlaylistManager.create(name);
+      if (pl) {
+        newPlInput.value = "";
+        renderPlaylistsModalList();
+        showToast(`📂 Created playlist "${pl.name}" → Downloads/${pl.folderName}/`, "success");
+      }
+    };
+    createPlBtn.addEventListener("click", doCreatePl);
+    newPlInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); doCreatePl(); }
+    });
+  }
+  const plVerifyBtn = document.getElementById("playlistsVerifyDownloadsBtn");
+  if (plVerifyBtn) {
+    plVerifyBtn.addEventListener("click", async () => {
+      await DownloadSyncManager.triggerInteractiveVerify();
+      renderPlaylistsModalList();
+    });
+  }
+  const plFolderBtn = document.getElementById("playlistsPickFolderBtn");
+  if (plFolderBtn) {
+    plFolderBtn.addEventListener("click", async () => {
+      const h = await DownloadFolderManager.pickDownloadsFolder();
+      if (h) {
+        plFolderBtn.textContent = `📁 Folder: ${h.name}`;
+        await DownloadSyncManager.verifyAll({ silent: false, interactive: true });
+        renderPlaylistsModalList();
       }
     });
   }
@@ -4434,7 +4560,7 @@ function markSongDownloaded(songOrId, meta = null) {
       : (mode !== "browser_download");
     const defaultFolder = (typeof ManualCategoryManager !== "undefined" && typeof ManualCategoryManager.getFolderName === "function")
       ? ManualCategoryManager.getFolderName(songOrId)
-      : "Uncategorized";
+      : "Songs";
     AppState.downloadRecords[idStr] = {
       songId: idStr,
       downloadKey: keyStr || "",
@@ -4512,7 +4638,7 @@ const DownloadSyncManager = {
         songId: id,
         downloadKey: rec.downloadKey || "",
         filename: rec.filename || "",
-        folderName: rec.folderName || "Uncategorized",
+        folderName: rec.folderName || "Songs",
         mode: rec.mode || "browser_download"
       });
     }
@@ -4532,7 +4658,7 @@ const DownloadSyncManager = {
           songId: rawId,
           downloadKey: songObj ? getSongDownloadKey(songObj) : "",
           filename: guessFile,
-          folderName: songObj ? ManualCategoryManager.getFolderName(songObj) : "Uncategorized",
+          folderName: songObj ? (ManualCategoryManager.getFolderName(songObj) || "Songs") : "Songs",
           mode: "browser_download"
         });
       }
@@ -4605,7 +4731,7 @@ const DownloadSyncManager = {
 
       // 1. Check the exact manual category folder first
       try {
-        const catDir = await rootHandle.getDirectoryHandle(item.folderName || "Uncategorized", { create: false });
+        const catDir = await rootHandle.getDirectoryHandle(item.folderName || "Songs", { create: false });
         const chk = await this._checkFileInDirHandle(catDir, item.filename);
         if (chk.exists) {
           found = true;
@@ -4686,7 +4812,7 @@ const DownloadSyncManager = {
     if (typeof API_BASE === "undefined" || !API_BASE || typeof fetch !== "function") return null;
     const filesPayload = entries
       .filter(e => e.songId && e.filename)
-      .map(e => ({ song_id: e.songId, filename: e.filename, folder: e.folderName || "Uncategorized" }));
+      .map(e => ({ song_id: e.songId, filename: e.filename, folder: e.folderName || "Songs" }));
     if (filesPayload.length === 0) return null;
 
     try {
@@ -4940,17 +5066,16 @@ const DownloadSyncManager = {
 };
 
 // ==========================================================================
-// ==========================================================================
 // 100% MANUAL SONG CATEGORIZATION & CATEGORY-BASED DOWNLOAD FOLDER MANAGER
 // Automatic categorization is COMPLETELY REMOVED.
-// Every song remains "Uncategorized" until the user manually assigns one.
+// ZERO "Uncategorized" category is ever displayed to the user.
+// Songs have NO category until the user explicitly confirms one!
 // ==========================================================================
 const MANUAL_CATEGORIES_STORAGE_KEY = "pranesh_hub_manual_categories";
 const CUSTOM_CATEGORIES_STORAGE_KEY = "pranesh_hub_custom_categories";
 
 const GENRE_DEFINITIONS = {
   all: { id: "all", label: "✨ All Songs", folder: "All", icon: "✨" },
-  uncategorized: { id: "uncategorized", label: "🏷️ Uncategorized", folder: "Uncategorized", icon: "🏷️" },
   melody: { id: "melody", label: "❤️ Melody", folder: "Melody", icon: "❤️" },
   kuthu: { id: "kuthu", label: "🔥 Kuthu", folder: "Kuthu", icon: "🔥" },
   folk: { id: "folk", label: "🥁 Folk", folder: "Folk", icon: "🥁" },
@@ -4978,7 +5103,7 @@ function sanitizeFolderName(name) {
     .replace(/\s+/g, " ")
     .trim()
     .substring(0, 60);
-  return cleaned || "Uncategorized";
+  return cleaned || "";
 }
 
 function slugifyCategoryId(name) {
@@ -5001,7 +5126,9 @@ const ManualCategoryManager = {
     }
     if (this._customCategories === null) {
       const rawCustom = safeGetStorage(CUSTOM_CATEGORIES_STORAGE_KEY, []);
-      this._customCategories = Array.isArray(rawCustom) ? rawCustom.filter(c => c && c.id && c.label) : [];
+      this._customCategories = Array.isArray(rawCustom)
+        ? rawCustom.filter(c => c && c.id && c.label && c.id !== "uncategorized" && String(c.folder || "").toLowerCase() !== "uncategorized")
+        : [];
     }
   },
 
@@ -5013,10 +5140,11 @@ const ManualCategoryManager = {
     safeSetStorage(CUSTOM_CATEGORIES_STORAGE_KEY, this._customCategories || []);
   },
 
+  // Returns ONLY real user-selectable categories — NEVER includes "Uncategorized"!
   getAllCategories() {
     this._load();
     const builtInKeys = [
-      "uncategorized", "melody", "kuthu", "love", "romantic", "sad_melody",
+      "melody", "kuthu", "love", "romantic", "sad_melody",
       "folk", "folk_dance", "gaana", "rap", "hiphop", "classical",
       "devotional", "motivational", "western", "instrumental", "fusion",
       "independent_album", "film_album"
@@ -5038,8 +5166,8 @@ const ManualCategoryManager = {
 
   getDefinition(catId) {
     this._load();
-    if (!catId || catId === "uncategorized") return GENRE_DEFINITIONS.uncategorized;
-    if (GENRE_DEFINITIONS[catId]) return GENRE_DEFINITIONS[catId];
+    if (!catId || catId === "uncategorized" || catId === "none") return null;
+    if (GENRE_DEFINITIONS[catId] && catId !== "all") return GENRE_DEFINITIONS[catId];
     const custom = this._customCategories.find(c => c.id === catId);
     if (custom) {
       return {
@@ -5050,28 +5178,34 @@ const ManualCategoryManager = {
         isCustom: true
       };
     }
-    return GENRE_DEFINITIONS.uncategorized;
+    return null;
   },
 
+  // Returns assigned category ID or null when unassigned (NEVER returns "uncategorized"!)
   getCategory(songOrId) {
     this._load();
     const id = (typeof songOrId === "string" || typeof songOrId === "number")
       ? String(songOrId)
       : (songOrId && songOrId.id ? String(songOrId.id) : "");
-    if (!id) return "uncategorized";
+    if (!id) return null;
     const assigned = this._assignments[id];
-    if (!assigned || assigned === "uncategorized") return "uncategorized";
-    // Verify custom category still exists; otherwise treat safely as uncategorized
-    if (GENRE_DEFINITIONS[assigned] || this._customCategories.some(c => c.id === assigned)) {
+    if (!assigned || assigned === "uncategorized" || assigned === "none") return null;
+    if ((GENRE_DEFINITIONS[assigned] && assigned !== "all") || this._customCategories.some(c => c.id === assigned)) {
       return assigned;
     }
-    return "uncategorized";
+    return null;
   },
 
+  hasCategory(songOrId) {
+    return this.getCategory(songOrId) !== null;
+  },
+
+  // Returns the sanitized manual category folder name, or "" if no category is assigned yet
   getFolderName(songOrId) {
     const catId = this.getCategory(songOrId);
+    if (!catId) return "";
     const def = this.getDefinition(catId);
-    return sanitizeFolderName(def.folder || "Uncategorized");
+    return def ? sanitizeFolderName(def.folder || "") : "";
   },
 
   setCategory(songOrId, catId) {
@@ -5079,12 +5213,12 @@ const ManualCategoryManager = {
     const id = (typeof songOrId === "string" || typeof songOrId === "number")
       ? String(songOrId)
       : (songOrId && songOrId.id ? String(songOrId.id) : "");
-    if (!id) return "uncategorized";
+    if (!id) return null;
 
-    if (!catId || catId === "uncategorized") {
+    if (!catId || catId === "uncategorized" || catId === "none") {
       delete this._assignments[id];
       this._saveAssignments();
-      return "uncategorized";
+      return null;
     }
     this._assignments[id] = catId;
     this._saveAssignments();
@@ -5092,7 +5226,7 @@ const ManualCategoryManager = {
   },
 
   removeCategory(songOrId) {
-    return this.setCategory(songOrId, "uncategorized");
+    return this.setCategory(songOrId, null);
   },
 
   createCustomCategory(rawName) {
@@ -5101,7 +5235,6 @@ const ManualCategoryManager = {
     if (!cleanName || cleanName.toLowerCase() === "uncategorized" || cleanName.toLowerCase() === "all") {
       return null;
     }
-    // Check if an existing built-in or custom category matches by folder name (case-insensitive)
     const lower = cleanName.toLowerCase();
     const existing = this.getAllCategories().find(c => (c.folder || "").toLowerCase() === lower);
     if (existing) return existing;
@@ -5117,6 +5250,7 @@ const ManualCategoryManager = {
     };
     this._customCategories.push(entry);
     this._saveCustom();
+    refreshCategoryFilterDropdowns();
     return entry;
   },
 
@@ -5133,6 +5267,7 @@ const ManualCategoryManager = {
     }
     this._saveCustom();
     if (changed) this._saveAssignments();
+    refreshCategoryFilterDropdowns();
     return true;
   },
 
@@ -5142,7 +5277,504 @@ const ManualCategoryManager = {
   }
 };
 
-// Category-Based Download Folder Manager (File System Access API + Collision Prevention + Folder ZIP fallback)
+function refreshCategoryFilterDropdowns() {
+  if (typeof document === "undefined") return;
+  const f1 = document.getElementById("filterFavTypeSelect");
+  if (f1) {
+    const cur = AppState.favActiveType || "all";
+    f1.innerHTML = renderFavTypeOptionsHTML(cur);
+  }
+}
+
+// ==========================================================================
+// ADJUSTABLE SETTINGS & PLAYBACK-DURATION USAGE CALCULATION MANAGER
+// Calculates ACTUAL listening seconds from playback events — NOT play clicks!
+// Handles Play, Pause, Resume, Seek, Stop, Replay, duplicate-event guards,
+// persistent storage across reloads, and adjustable Base / Limit / Capacity.
+// ==========================================================================
+const SETTINGS_STORAGE_KEY = "pranesh_hub_settings";
+const USAGE_STORAGE_KEY = "pranesh_hub_usage_stats";
+const PLAYLISTS_STORAGE_KEY = "pranesh_hub_named_playlists";
+
+const DEFAULT_SETTINGS = {
+  baseSeconds: 0,
+  dailyLimitSeconds: 3600,
+  batchDownloadLimit: 50,
+  pageSize: 24,
+  dbSyncLimit: 5000
+};
+
+const SettingsManager = {
+  _data: null,
+
+  init() {
+    this._load();
+    AppState.pageSize = this.get("pageSize");
+  },
+
+  _load() {
+    if (this._data) return this._data;
+    const raw = safeGetStorage(SETTINGS_STORAGE_KEY, {});
+    this._data = {
+      baseSeconds: Math.max(0, Math.round(Number(raw.baseSeconds ?? DEFAULT_SETTINGS.baseSeconds) || 0)),
+      dailyLimitSeconds: Math.max(0, Math.round(Number(raw.dailyLimitSeconds ?? DEFAULT_SETTINGS.dailyLimitSeconds) || 0)),
+      batchDownloadLimit: Math.min(500, Math.max(1, Math.round(Number(raw.batchDownloadLimit ?? DEFAULT_SETTINGS.batchDownloadLimit) || 50))),
+      pageSize: Math.min(120, Math.max(6, Math.round(Number(raw.pageSize ?? DEFAULT_SETTINGS.pageSize) || 24))),
+      dbSyncLimit: Math.min(100000, Math.max(100, Math.round(Number(raw.dbSyncLimit ?? DEFAULT_SETTINGS.dbSyncLimit) || 5000)))
+    };
+    return this._data;
+  },
+
+  get(key) {
+    this._load();
+    return this._data[key];
+  },
+
+  getAll() {
+    this._load();
+    return { ...this._data };
+  },
+
+  set(key, rawValue) {
+    this._load();
+    const num = Number(rawValue);
+    if (Number.isNaN(num)) return this._data[key];
+    if (key === "baseSeconds") this._data.baseSeconds = Math.max(0, Math.round(num));
+    else if (key === "dailyLimitSeconds") this._data.dailyLimitSeconds = Math.max(0, Math.round(num));
+    else if (key === "batchDownloadLimit") this._data.batchDownloadLimit = Math.min(500, Math.max(1, Math.round(num)));
+    else if (key === "pageSize") {
+      this._data.pageSize = Math.min(120, Math.max(6, Math.round(num)));
+      AppState.pageSize = this._data.pageSize;
+    } else if (key === "dbSyncLimit") this._data.dbSyncLimit = Math.min(100000, Math.max(100, Math.round(num)));
+    else return undefined;
+
+    safeSetStorage(SETTINGS_STORAGE_KEY, this._data);
+    if (typeof UsageTracker !== "undefined") UsageTracker.refreshUI();
+    return this._data[key];
+  },
+
+  adjust(key, delta) {
+    const current = this.get(key) || 0;
+    return this.set(key, current + Number(delta || 0));
+  }
+};
+
+function _getTodayDateKey(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+const UsageTracker = {
+  _state: null,
+  _isCounting: false,
+  _activeSong: null,
+  _activeStartWallMs: 0,
+  _lastMediaSec: 0,
+  _sessionStartWallMs: 0,
+  _sessionAccumSec: 0,
+  _isSeeking: false,
+  _lastFlushWallMs: 0,
+  _initialized: false,
+
+  _load() {
+    if (this._state) return this._state;
+    const raw = safeGetStorage(USAGE_STORAGE_KEY, {});
+    this._state = {
+      totalSeconds: Math.max(0, Number(raw.totalSeconds) || 0),
+      dailySeconds: (raw.dailySeconds && typeof raw.dailySeconds === "object") ? { ...raw.dailySeconds } : {},
+      perSongSeconds: (raw.perSongSeconds && typeof raw.perSongSeconds === "object") ? { ...raw.perSongSeconds } : {},
+      history: Array.isArray(raw.history) ? raw.history.slice(0, 100) : []
+    };
+    return this._state;
+  },
+
+  _save() {
+    this._load();
+    safeSetStorage(USAGE_STORAGE_KEY, this._state);
+  },
+
+  init() {
+    this._load();
+    if (this._initialized) return;
+    this._initialized = true;
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden && this._isCounting) {
+          this._flushDelta(Date.now(), (typeof audioPlayer !== "undefined" ? audioPlayer.currentTime : this._lastMediaSec));
+        }
+      });
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("beforeunload", () => {
+        if (this._isCounting) {
+          this.pause("unload", (typeof audioPlayer !== "undefined" ? audioPlayer.currentTime : this._lastMediaSec));
+        }
+      });
+    }
+    this.refreshUI();
+  },
+
+  _commitSeconds(deltaSec, song, nowMs) {
+    if (!(deltaSec > 0)) return 0;
+    this._load();
+    const todayKey = _getTodayDateKey(nowMs);
+    this._state.totalSeconds += deltaSec;
+    this._state.dailySeconds[todayKey] = (Number(this._state.dailySeconds[todayKey]) || 0) + deltaSec;
+    if (song && song.id) {
+      const sid = String(song.id);
+      this._state.perSongSeconds[sid] = (Number(this._state.perSongSeconds[sid]) || 0) + deltaSec;
+    }
+    this._sessionAccumSec += deltaSec;
+    return deltaSec;
+  },
+
+  _flushDelta(nowMs = Date.now(), mediaTimeSec = null) {
+    if (!this._isCounting || this._isSeeking) return 0;
+    const wallElapsedSec = (nowMs - this._activeStartWallMs) / 1000;
+    if (wallElapsedSec <= 0.05) return 0;
+
+    let counted = wallElapsedSec;
+    // Cross-check with media clock if provided (prevents counting jumps/seeks or stalled audio)
+    if (typeof mediaTimeSec === "number" && !Number.isNaN(mediaTimeSec) && mediaTimeSec >= 0) {
+      const mediaDelta = mediaTimeSec - this._lastMediaSec;
+      const rate = (typeof AppState !== "undefined" && Number(AppState.playbackSpeed) > 0) ? Number(AppState.playbackSpeed) : 1.0;
+      if (mediaDelta >= 0 && mediaDelta <= wallElapsedSec * Math.max(rate, 2.0) + 1.5) {
+        counted = Math.min(wallElapsedSec, mediaDelta / Math.max(rate, 0.25));
+      } else if (mediaDelta < 0) {
+        // Song jumped backward / looped / replayed: keep bounded wall delta if small, else reset clock
+        counted = wallElapsedSec <= 2 ? wallElapsedSec : 0;
+      } else {
+        // Huge forward jump (seek): do NOT count skipped seconds!
+        counted = 0;
+      }
+      this._lastMediaSec = mediaTimeSec;
+    }
+    this._activeStartWallMs = nowMs;
+
+    if (counted > 0) {
+      // Cap single tick flush at 60s to prevent runaway background tab spikes
+      counted = Math.min(counted, 60);
+      this._commitSeconds(counted, this._activeSong, nowMs);
+      if (nowMs - this._lastFlushWallMs >= 1000) {
+        this._lastFlushWallMs = nowMs;
+        this._save();
+        this.refreshUI();
+      }
+    }
+    return counted;
+  },
+
+  start(song, mediaTimeSec = 0, nowMs = Date.now()) {
+    this._load();
+    // Guard against duplicate playing events for the exact same active song!
+    if (this._isCounting && this._activeSong && song && this._activeSong.id === song.id && !this._isSeeking) {
+      return false;
+    }
+    // If switching songs while another was counting, finalize the previous session first
+    if (this._isCounting && this._activeSong && (!song || this._activeSong.id !== song.id)) {
+      this.stop("switch", this._lastMediaSec, nowMs);
+    }
+    this._activeSong = song || this._activeSong || null;
+    this._isCounting = true;
+    this._isSeeking = false;
+    this._activeStartWallMs = nowMs;
+    this._lastMediaSec = (typeof mediaTimeSec === "number" && !Number.isNaN(mediaTimeSec)) ? mediaTimeSec : 0;
+    if (!this._sessionStartWallMs) {
+      this._sessionStartWallMs = nowMs;
+      this._sessionAccumSec = 0;
+    }
+    this.refreshUI();
+    return true;
+  },
+
+  pause(reason = "pause", mediaTimeSec = null, nowMs = Date.now()) {
+    if (!this._isCounting) return 0;
+    const flushed = this._flushDelta(nowMs, mediaTimeSec);
+    this._isCounting = false;
+    this._save();
+    this.refreshUI();
+    return flushed;
+  },
+
+  onSeeking(mediaTimeSec = 0, nowMs = Date.now()) {
+    if (this._isCounting && !this._isSeeking) {
+      this._flushDelta(nowMs, mediaTimeSec);
+    }
+    this._isSeeking = true;
+  },
+
+  onSeeked(mediaTimeSec = 0, nowMs = Date.now()) {
+    this._isSeeking = false;
+    this._lastMediaSec = (typeof mediaTimeSec === "number" && !Number.isNaN(mediaTimeSec)) ? mediaTimeSec : 0;
+    this._activeStartWallMs = nowMs;
+  },
+
+  onTimeUpdate(mediaTimeSec = 0, nowMs = Date.now()) {
+    if (!this._isCounting || this._isSeeking) return 0;
+    return this._flushDelta(nowMs, mediaTimeSec);
+  },
+
+  stop(reason = "stop", mediaTimeSec = null, nowMs = Date.now()) {
+    let flushed = 0;
+    if (this._isCounting) {
+      flushed = this._flushDelta(nowMs, mediaTimeSec);
+      this._isCounting = false;
+    }
+    // Save session history entry if >= 1s was actually listened
+    if (this._sessionAccumSec >= 1 && this._activeSong) {
+      this._load();
+      this._state.history.unshift({
+        songId: String(this._activeSong.id || ""),
+        title: String(this._activeSong.title || "Track"),
+        artist: String(this._activeSong.artist || ""),
+        seconds: Math.round(this._sessionAccumSec),
+        reason,
+        startedAt: this._sessionStartWallMs || nowMs,
+        endedAt: nowMs
+      });
+      if (this._state.history.length > 100) this._state.history = this._state.history.slice(0, 100);
+    }
+    this._sessionStartWallMs = 0;
+    this._sessionAccumSec = 0;
+    this._save();
+    this.refreshUI();
+    return flushed;
+  },
+
+  getSnapshot(nowMs = Date.now()) {
+    this._load();
+    const todayKey = _getTodayDateKey(nowMs);
+    const totalSeconds = Math.round(this._state.totalSeconds);
+    const todaySeconds = Math.round(Number(this._state.dailySeconds[todayKey]) || 0);
+    const sessionSeconds = Math.round(this._sessionAccumSec);
+    const baseSeconds = SettingsManager.get("baseSeconds") || 0;
+    const dailyLimitSeconds = SettingsManager.get("dailyLimitSeconds") || 0;
+    const isUnlimited = dailyLimitSeconds === 0;
+    const effectiveCapacity = isUnlimited ? 0 : (baseSeconds + dailyLimitSeconds);
+    const remainingSeconds = isUnlimited ? null : Math.max(0, effectiveCapacity - todaySeconds);
+    const usagePercent = isUnlimited || effectiveCapacity <= 0 ? 0 : Math.min(100, Math.round((todaySeconds / effectiveCapacity) * 100));
+    return {
+      totalSeconds,
+      todaySeconds,
+      sessionSeconds,
+      baseSeconds,
+      dailyLimitSeconds,
+      effectiveCapacity,
+      remainingSeconds,
+      usagePercent,
+      isUnlimited,
+      isCounting: this._isCounting,
+      history: [...this._state.history]
+    };
+  },
+
+  setTodaySeconds(newValueSec) {
+    this._load();
+    const val = Math.max(0, Math.round(Number(newValueSec) || 0));
+    const todayKey = _getTodayDateKey();
+    const prev = Math.round(Number(this._state.dailySeconds[todayKey]) || 0);
+    const diff = val - prev;
+    this._state.dailySeconds[todayKey] = val;
+    this._state.totalSeconds = Math.max(0, Math.round(this._state.totalSeconds) + diff);
+    this._save();
+    this.refreshUI();
+    return val;
+  },
+
+  adjustTodaySeconds(deltaSec) {
+    const snap = this.getSnapshot();
+    return this.setTodaySeconds(snap.todaySeconds + Number(deltaSec || 0));
+  },
+
+  resetToday() {
+    return this.setTodaySeconds(0);
+  },
+
+  resetAll() {
+    this._load();
+    this._state.totalSeconds = 0;
+    this._state.dailySeconds = {};
+    this._state.perSongSeconds = {};
+    this._state.history = [];
+    this._sessionAccumSec = 0;
+    this._save();
+    this.refreshUI();
+  },
+
+  refreshUI() {
+    if (typeof document === "undefined") return;
+    const elTotal = document.getElementById("usageTotalSeconds");
+    if (!elTotal) return;
+    const snap = this.getSnapshot();
+    elTotal.textContent = `${snap.totalSeconds}s`;
+    const elToday = document.getElementById("usageTodaySeconds");
+    if (elToday) elToday.textContent = `${snap.todaySeconds}s`;
+    const elSession = document.getElementById("usageSessionSeconds");
+    if (elSession) elSession.textContent = `${snap.sessionSeconds}s`;
+    const elRem = document.getElementById("usageRemainingSeconds");
+    if (elRem) elRem.textContent = snap.isUnlimited ? "∞" : `${snap.remainingSeconds}s`;
+    const bar = document.getElementById("usageProgressBar");
+    if (bar) bar.style.width = `${snap.usagePercent}%`;
+    const stateTxt = document.getElementById("usageLiveStateText");
+    if (stateTxt) stateTxt.textContent = snap.isCounting ? `🟢 Counting live (${this._activeSong ? this._activeSong.title : "Track"})` : "⏸ Idle (paused time not counted)";
+    const capTxt = document.getElementById("usageEffectiveCapacityText");
+    if (capTxt) capTxt.textContent = snap.isUnlimited ? "Capacity: Unlimited" : `Capacity: ${snap.effectiveCapacity}s (${snap.baseSeconds}s base + ${snap.dailyLimitSeconds}s limit)`;
+
+    const todayInput = document.getElementById("settingTodayUsageInput");
+    if (todayInput && document.activeElement !== todayInput) todayInput.value = snap.todaySeconds;
+    const baseInput = document.getElementById("settingBaseSeconds");
+    if (baseInput && document.activeElement !== baseInput) baseInput.value = snap.baseSeconds;
+    const limitInput = document.getElementById("settingDailyLimitSeconds");
+    if (limitInput && document.activeElement !== limitInput) limitInput.value = snap.dailyLimitSeconds;
+
+    const histEl = document.getElementById("usageHistoryList");
+    if (histEl) {
+      if (snap.history.length === 0) {
+        histEl.innerHTML = `<div class="tab-empty-msg">No playback seconds recorded yet. Play a song to begin tracking!</div>`;
+      } else {
+        histEl.innerHTML = snap.history.slice(0, 20).map(h => `
+          <div class="usage-hist-item">
+            <div>
+              <strong>${escapeHTML(h.title || "Track")}</strong>
+              <span class="usage-hist-sub">${escapeHTML(h.artist || "")} • ${new Date(h.endedAt || h.startedAt).toLocaleTimeString()}</span>
+            </div>
+            <span class="usage-hist-sec">${Math.round(h.seconds || 0)}s</span>
+          </div>
+        `).join("");
+      }
+    }
+  }
+};
+
+// ==========================================================================
+// NAMED PLAYLISTS MANAGER & EXACT-FOLDER DOWNLOAD SYNCHRONIZATION
+// Each playlist downloads into Downloads/<ExactPlaylistName>/
+// ==========================================================================
+const PlaylistManager = {
+  _playlists: null,
+
+  init() {
+    this._load();
+  },
+
+  _load() {
+    if (this._playlists) return this._playlists;
+    const raw = safeGetStorage(PLAYLISTS_STORAGE_KEY, []);
+    this._playlists = Array.isArray(raw) ? raw.filter(p => p && p.id && p.name) : [];
+    return this._playlists;
+  },
+
+  _save() {
+    safeSetStorage(PLAYLISTS_STORAGE_KEY, this._playlists || []);
+  },
+
+  getAll() {
+    this._load();
+    return this._playlists.map(p => ({ ...p, songIds: Array.isArray(p.songIds) ? [...p.songIds] : [] }));
+  },
+
+  getById(id) {
+    this._load();
+    return this._playlists.find(p => p.id === id) || null;
+  },
+
+  create(rawName) {
+    this._load();
+    const cleanName = sanitizeFolderName(rawName);
+    if (!cleanName) return null;
+    const existing = this._playlists.find(p => p.name.toLowerCase() === cleanName.toLowerCase());
+    if (existing) return existing;
+    const pl = {
+      id: `pl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      folderName: cleanName, // Exact playlist name used as folder name!
+      songIds: [],
+      songsSnapshot: {}, // Stores minimal metadata for offline/reload rendering
+      createdAt: Date.now()
+    };
+    this._playlists.push(pl);
+    this._save();
+    return pl;
+  },
+
+  rename(id, newName) {
+    this._load();
+    const clean = sanitizeFolderName(newName);
+    const pl = this.getById(id);
+    if (!pl || !clean) return false;
+    pl.name = clean;
+    pl.folderName = clean;
+    this._save();
+    return true;
+  },
+
+  remove(id) {
+    this._load();
+    this._playlists = this._playlists.filter(p => p.id !== id);
+    this._save();
+    return true;
+  },
+
+  addSong(playlistId, song) {
+    this._load();
+    const pl = this.getById(playlistId);
+    if (!pl || !song || !song.id) return false;
+    const sid = String(song.id);
+    if (!Array.isArray(pl.songIds)) pl.songIds = [];
+    if (!pl.songsSnapshot) pl.songsSnapshot = {};
+    if (!pl.songIds.includes(sid)) pl.songIds.push(sid);
+    pl.songsSnapshot[sid] = {
+      id: sid,
+      title: song.title || "Song",
+      artist: song.artist || "",
+      album: song.album || "",
+      cover_url: song.cover_url || "",
+      audio_url: song.audio_url || ""
+    };
+    this._save();
+    return true;
+  },
+
+  removeSong(playlistId, songId) {
+    this._load();
+    const pl = this.getById(playlistId);
+    if (!pl) return false;
+    const sid = String(songId);
+    pl.songIds = (pl.songIds || []).filter(id => id !== sid);
+    if (pl.songsSnapshot) delete pl.songsSnapshot[sid];
+    this._save();
+    return true;
+  },
+
+  getPlaylistSongs(playlistId) {
+    const pl = this.getById(playlistId);
+    if (!pl) return [];
+    return (pl.songIds || []).map(sid => {
+      const live = (typeof AppState.masterSongs !== "undefined" ? AppState.masterSongs.find(s => String(s.id) === sid) : null);
+      return live || (pl.songsSnapshot && pl.songsSnapshot[sid]) || { id: sid, title: sid, artist: "" };
+    });
+  },
+
+  getDownloadStatus(playlistId) {
+    const pl = this.getById(playlistId);
+    if (!pl) return { total: 0, verified: 0, unverified: 0, missing: 0 };
+    let verified = 0;
+    let unverified = 0;
+    let missing = 0;
+    for (const sid of (pl.songIds || [])) {
+      const st = getSongDownloadStatus(sid);
+      if (st === "verified") verified++;
+      else if (st === "unverified") unverified++;
+      else missing++;
+    }
+    return { total: (pl.songIds || []).length, verified, unverified, missing };
+  }
+};
+
+// Category-Based & Playlist-Based Download Folder Manager (File System Access API + Collision Prevention)
 const DownloadFolderManager = {
   rootDirHandle: null,
 
@@ -5152,7 +5784,7 @@ const DownloadFolderManager = {
 
   async pickDownloadsFolder() {
     if (!this.supportsDirectoryPicker()) {
-      showToast("ℹ️ Your browser saves downloads directly to your Downloads folder. Use 'Download All (Folder ZIP)' to get Melody/, Kuthu/, and custom category folders on Android!", "info");
+      showToast("ℹ️ Your browser saves downloads directly to your Downloads folder. Use Folder ZIP to get exact Category or Playlist subfolders on Android!", "info");
       return null;
     }
     try {
@@ -5161,7 +5793,7 @@ const DownloadFolderManager = {
       if (typeof MusicDB !== "undefined" && typeof MusicDB.putSetting === "function") {
         MusicDB.putSetting("downloads_dir_handle", handle).catch(() => {});
       }
-      showToast(`📁 Connected folder "${handle.name}". Songs will save into ${handle.name}/<Category>/!`, "success");
+      showToast(`📁 Connected folder "${handle.name}". Songs will save into ${handle.name}/<Category or Playlist>/!`, "success");
       return handle;
     } catch (err) {
       if (err && err.name !== "AbortError") {
@@ -5180,11 +5812,9 @@ const DownloadFolderManager = {
     while (counter < 1000) {
       try {
         await dirHandle.getFileHandle(candidate, { create: false });
-        // File already exists — do NOT overwrite! Append (1), (2), etc.
         candidate = `${base} (${counter})${ext}`;
         counter++;
       } catch (err) {
-        // NotFoundError means filename is available
         if (err && err.name === "NotFoundError") {
           const handle = await dirHandle.getFileHandle(candidate, { create: true });
           return { handle, finalFilename: candidate };
@@ -5197,10 +5827,11 @@ const DownloadFolderManager = {
     return { handle, finalFilename: fallbackName };
   },
 
-  async saveBlobToCategoryFolder(blob, filename, songOrId) {
+  async saveBlobToNamedFolder(blob, filename, explicitFolderName) {
     if (!this.rootDirHandle) return { savedDirectly: false };
+    const folderName = sanitizeFolderName(explicitFolderName);
+    if (!folderName) return { savedDirectly: false, error: "missing_folder" };
     try {
-      // Check/request write permission if needed
       if (typeof this.rootDirHandle.queryPermission === "function") {
         let perm = await this.rootDirHandle.queryPermission({ mode: "readwrite" });
         if (perm !== "granted" && typeof this.rootDirHandle.requestPermission === "function") {
@@ -5209,9 +5840,8 @@ const DownloadFolderManager = {
         if (perm !== "granted") return { savedDirectly: false };
       }
 
-      const folderName = ManualCategoryManager.getFolderName(songOrId);
-      const categoryDir = await this.rootDirHandle.getDirectoryHandle(folderName, { create: true });
-      const { handle, finalFilename } = await this.getUniqueFileHandle(categoryDir, filename);
+      const targetDir = await this.rootDirHandle.getDirectoryHandle(folderName, { create: true });
+      const { handle, finalFilename } = await this.getUniqueFileHandle(targetDir, filename);
       const writable = await handle.createWritable();
       await writable.write(blob);
       await writable.close();
@@ -5219,16 +5849,24 @@ const DownloadFolderManager = {
         savedDirectly: true,
         folderName,
         finalFilename,
+        size: blob && typeof blob.size === "number" ? blob.size : 0,
         fullPath: `${this.rootDirHandle.name}/${folderName}/${finalFilename}`
       };
     } catch (err) {
       console.warn("[DownloadFolderManager] Direct folder save notice:", err.message || err);
       return { savedDirectly: false, error: err.message || String(err) };
     }
+  },
+
+  async saveBlobToCategoryFolder(blob, filename, songOrId, overrideFolderName = "") {
+    const folderName = overrideFolderName ? sanitizeFolderName(overrideFolderName) : ManualCategoryManager.getFolderName(songOrId);
+    if (!folderName) return { savedDirectly: false, error: "category_required" };
+    return this.saveBlobToNamedFolder(blob, filename, folderName);
   }
 };
 
 function renderFavTypeOptionsHTML(activeType = "all") {
+  // NEVER include "Uncategorized" or "Needs Verification" options!
   const cats = [{ id: "all", label: "✨ All Songs" }, ...ManualCategoryManager.getAllCategories()];
   return cats.map(def => {
     const isSel = (activeType === def.id || (!activeType && def.id === "all"));
@@ -5237,27 +5875,37 @@ function renderFavTypeOptionsHTML(activeType = "all") {
 }
 
 // 100% Manual Only: NEVER analyzes song title, lyrics, metadata, or audio!
-// Returns ONLY the category explicitly assigned by the user, or "uncategorized".
+// Returns ONLY the category explicitly assigned by the user, or null (never "Uncategorized"!).
 function analyzeSongGenre(song) {
   if (!song) {
     return {
-      primary: "uncategorized",
-      label: GENRE_DEFINITIONS.uncategorized.label,
-      folder: "Uncategorized",
+      primary: null,
+      label: "",
+      folder: "",
       secondary: [],
-      badges: [GENRE_DEFINITIONS.uncategorized.label],
+      badges: [],
       isManual: false
     };
   }
   const catId = ManualCategoryManager.getCategory(song);
-  const def = ManualCategoryManager.getDefinition(catId);
+  const def = catId ? ManualCategoryManager.getDefinition(catId) : null;
+  if (!def) {
+    return {
+      primary: null,
+      label: "",
+      folder: "",
+      secondary: [],
+      badges: [],
+      isManual: false
+    };
+  }
   return {
     primary: def.id,
     label: def.label,
-    folder: sanitizeFolderName(def.folder || "Uncategorized"),
+    folder: sanitizeFolderName(def.folder || ""),
     secondary: [],
     badges: [def.label],
-    isManual: catId !== "uncategorized"
+    isManual: true
   };
 }
 
@@ -5265,60 +5913,80 @@ function analyzeSongGenre(song) {
 function songMatchesFavType(song, type) {
   if (!song || !type || type === "all") return true;
   const assigned = ManualCategoryManager.getCategory(song);
-  if (type === "uncategorized" || type === "needs_verification") {
-    return assigned === "uncategorized";
-  }
+  if (!assigned) return false;
   if (type === "sad") return assigned === "sad_melody" || assigned === "sad";
   return assigned === type;
 }
 
-// Fast, lightweight Manual Category Picker Modal (works cleanly on Android & Desktop)
-function openCategoryPickerModal(song) {
+// Fast, lightweight Manual Category & Playlist Confirmation Popup (Android long-press, tap & Desktop right-click)
+function openCategoryPickerModal(song, options = {}) {
   if (typeof document === "undefined" || !song) return;
   const existing = document.getElementById("manualCategoryModal");
   if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
 
-  const currentCatId = ManualCategoryManager.getCategory(song);
-  const currentDef = ManualCategoryManager.getDefinition(currentCatId);
+  const requireCategory = Boolean(options && options.requireCategory);
+  const onConfirmCallback = (options && typeof options.onConfirm === "function") ? options.onConfirm : null;
+  const existingCatId = ManualCategoryManager.getCategory(song);
+  let pendingCatId = existingCatId; // User must explicitly CONFIRM before saving!
+  const pendingDef = pendingCatId ? ManualCategoryManager.getDefinition(pendingCatId) : null;
   const allCats = ManualCategoryManager.getAllCategories();
+  const allPlaylists = (typeof PlaylistManager !== "undefined") ? PlaylistManager.getAll() : [];
 
   const modal = document.createElement("div");
   modal.id = "manualCategoryModal";
   modal.className = "manual-cat-modal";
   modal.setAttribute("role", "dialog");
   modal.setAttribute("aria-modal", "true");
-  modal.setAttribute("aria-label", "Assign manual song category");
+  modal.setAttribute("aria-label", "Select song category");
 
   modal.innerHTML = `
     <div class="manual-cat-backdrop"></div>
     <div class="manual-cat-dialog">
       <div class="manual-cat-header">
         <div>
-          <h3 style="margin:0; font-size:1.05rem; color:#fff;">🏷️ Choose Category (Manual)</h3>
-          <p style="margin:4px 0 0; font-size:0.8rem; color:var(--text-muted);">${escapeHTML(song.title || "Song")} • Download folder: <strong id="manualCatFolderPreview" style="color:#c084fc;">Downloads/${escapeHTML(currentDef.folder)}/</strong></p>
+          <h3 style="margin:0; font-size:1.05rem; color:#fff;">${requireCategory ? "📁 Assign Category Before Downloading" : "🏷️ Choose Category (Manual)"}</h3>
+          <p style="margin:4px 0 0; font-size:0.8rem; color:var(--text-muted);">
+            ${escapeHTML(song.title || "Song")} • Download folder:
+            <strong id="manualCatFolderPreview" style="color:#c084fc;">${pendingDef ? `Downloads/${escapeHTML(pendingDef.folder)}/` : "Select a category below"}</strong>
+          </p>
         </div>
         <button type="button" id="closeManualCatModalBtn" class="btn btn-pill" style="padding:4px 10px;">✕</button>
       </div>
       <div class="manual-cat-grid" id="manualCatGrid">
         ${allCats.map(c => `
-          <button type="button" class="manual-cat-chip ${c.id === currentCatId ? "active" : ""}" data-cat-id="${escapeAttr(c.id)}" data-folder="${escapeAttr(c.folder)}">
+          <button type="button" class="manual-cat-chip ${c.id === pendingCatId ? "active" : ""}" data-cat-id="${escapeAttr(c.id)}" data-folder="${escapeAttr(c.folder)}">
             <span>${escapeHTML(c.label)}</span>
             ${c.isCustom ? `<span class="manual-cat-del" data-del-id="${escapeAttr(c.id)}" title="Delete custom category">×</span>` : ""}
           </button>
         `).join("")}
       </div>
       <div class="manual-cat-custom-row">
-        <input type="text" id="newCustomCatInput" class="manual-cat-input" placeholder="Create custom category (e.g. Workout, Night Drive)..." maxlength="40" autocomplete="off" />
-        <button type="button" id="addCustomCatBtn" class="btn btn-primary" style="padding:8px 14px; font-size:0.82rem;">+ Add &amp; Assign</button>
+        <input type="text" id="newCustomCatInput" class="manual-cat-input" placeholder="Create new category (e.g. Workout, Night Drive)..." maxlength="40" autocomplete="off" />
+        <button type="button" id="addCustomCatBtn" class="btn btn-pill" style="padding:8px 14px; font-size:0.82rem;">+ Create</button>
       </div>
+      ${allPlaylists.length > 0 ? `
+        <div class="manual-cat-playlist-row">
+          <span style="font-size:0.78rem; color:var(--text-dim); font-weight:600;">📂 Add to Playlist:</span>
+          <select id="modalAddToPlaylistSelect" class="fav-type-select" style="padding:5px 10px; font-size:0.78rem; flex:1;">
+            <option value="">-- Choose Playlist --</option>
+            ${allPlaylists.map(pl => `<option value="${escapeAttr(pl.id)}">${escapeHTML(pl.name)} (${pl.songIds.length})</option>`).join("")}
+          </select>
+          <button type="button" id="modalAddToPlaylistBtn" class="btn btn-pill" style="padding:5px 12px; font-size:0.76rem;">+ Add</button>
+        </div>
+      ` : ""}
       <div class="manual-cat-footer">
-        <button type="button" id="pickDownloadsFolderBtn" class="btn btn-pill" style="font-size:0.78rem;">
-          📁 ${DownloadFolderManager.rootDirHandle ? `Folder: ${escapeHTML(DownloadFolderManager.rootDirHandle.name)}` : "Choose Downloads Folder (Desktop)"}
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button type="button" id="pickDownloadsFolderBtn" class="btn btn-pill" style="font-size:0.76rem;">
+            📁 ${DownloadFolderManager.rootDirHandle ? `Folder: ${escapeHTML(DownloadFolderManager.rootDirHandle.name)}` : "Folder"}
+          </button>
+          <button type="button" id="modalVerifyDownloadsBtn" class="btn btn-pill verify-downloads-btn" style="font-size:0.76rem;">
+            🔄 Verify
+          </button>
+          ${existingCatId ? `<button type="button" id="clearManualCatBtn" class="btn btn-pill" style="font-size:0.76rem;">Remove</button>` : ""}
+        </div>
+        <button type="button" id="confirmManualCatBtn" class="btn btn-primary" style="padding:8px 16px; font-size:0.82rem;" ${pendingCatId ? "" : "disabled"}>
+          ${requireCategory ? "✅ Confirm &amp; Download" : "✅ Confirm &amp; Save"}
         </button>
-        <button type="button" id="modalVerifyDownloadsBtn" class="btn btn-pill verify-downloads-btn" style="font-size:0.78rem;">
-          🔄 Verify Downloads
-        </button>
-        <button type="button" id="clearManualCatBtn" class="btn btn-pill" style="font-size:0.78rem;">Clear (Uncategorized)</button>
       </div>
     </div>
   `;
@@ -5329,30 +5997,69 @@ function openCategoryPickerModal(song) {
     if (modal.parentNode) modal.parentNode.removeChild(modal);
   };
 
-  const applyCategory = (catId) => {
+  const folderPreviewEl = document.getElementById("manualCatFolderPreview");
+  const confirmBtn = document.getElementById("confirmManualCatBtn");
+
+  const updatePendingUI = (catId) => {
+    pendingCatId = catId || null;
+    const def = pendingCatId ? ManualCategoryManager.getDefinition(pendingCatId) : null;
+    modal.querySelectorAll(".manual-cat-chip").forEach(ch => {
+      ch.classList.toggle("active", Boolean(pendingCatId && ch.dataset.catId === pendingCatId));
+    });
+    if (folderPreviewEl) {
+      folderPreviewEl.textContent = def ? `Downloads/${def.folder}/` : "Select a category below";
+    }
+    if (confirmBtn) {
+      confirmBtn.disabled = !pendingCatId;
+    }
+  };
+
+  const commitCategory = (catId, runCallback = true) => {
     const appliedId = ManualCategoryManager.setCategory(song, catId);
-    const def = ManualCategoryManager.getDefinition(appliedId);
-    // Update badge in place without heavy full-page re-render!
-    document.querySelectorAll(`.card-category-picker-btn[data-id="${String(song.id).replace(/"/g, '\\"')}"]`).forEach(el => {
-      el.textContent = def.label;
-      el.title = `Manual category: ${def.label} (Downloads/${def.folder}/) — Tap to change`;
-      el.classList.toggle("is-assigned", appliedId !== "uncategorized");
+    const def = appliedId ? ManualCategoryManager.getDefinition(appliedId) : null;
+    const escapedId = String(song.id).replace(/"/g, '\\"');
+    document.querySelectorAll(`.card-category-picker-btn[data-id="${escapedId}"]`).forEach(el => {
+      if (def) {
+        el.textContent = def.label;
+        el.title = `Manual category: ${def.label} (Downloads/${def.folder}/) — Tap or long-press to change`;
+        el.classList.add("is-assigned");
+        el.classList.remove("is-unassigned");
+      } else {
+        el.textContent = "＋ Category";
+        el.title = "Long-press song or tap to assign a manual category";
+        el.classList.remove("is-assigned");
+        el.classList.add("is-unassigned");
+      }
     });
     showToast(
-      appliedId === "uncategorized"
-        ? `🏷️ "${song.title}" set to Uncategorized (Downloads/Uncategorized/)`
-        : `✅ "${song.title}" assigned to ${def.label} → Downloads/${def.folder}/`,
+      def
+        ? `✅ "${song.title}" assigned to ${def.label} → Downloads/${def.folder}/`
+        : `🗑️ Category removed from "${song.title}".`,
       "success"
     );
     closeModal();
+    if (runCallback && def && onConfirmCallback) {
+      onConfirmCallback(appliedId, def);
+    }
   };
 
-  modal.querySelector(".manual-cat-backdrop").addEventListener("click", closeModal);
+  const backdrop = modal.querySelector(".manual-cat-backdrop");
+  if (backdrop) backdrop.addEventListener("click", closeModal);
   const closeBtn = document.getElementById("closeManualCatModalBtn");
   if (closeBtn) closeBtn.addEventListener("click", closeModal);
 
   const clearBtn = document.getElementById("clearManualCatBtn");
-  if (clearBtn) clearBtn.addEventListener("click", () => applyCategory("uncategorized"));
+  if (clearBtn) clearBtn.addEventListener("click", () => commitCategory(null, false));
+
+  if (confirmBtn) {
+    confirmBtn.addEventListener("click", () => {
+      if (!pendingCatId) {
+        showToast("⚠️ Please select or create a category first.", "warning");
+        return;
+      }
+      commitCategory(pendingCatId, true);
+    });
+  }
 
   const folderBtn = document.getElementById("pickDownloadsFolderBtn");
   if (folderBtn) {
@@ -5372,7 +6079,23 @@ function openCategoryPickerModal(song) {
     });
   }
 
-  modal.querySelectorAll(".manual-cat-chip").forEach(chip => {
+  const addToPlBtn = document.getElementById("modalAddToPlaylistBtn");
+  const addToPlSelect = document.getElementById("modalAddToPlaylistSelect");
+  if (addToPlBtn && addToPlSelect) {
+    addToPlBtn.addEventListener("click", () => {
+      const plId = addToPlSelect.value;
+      if (!plId) {
+        showToast("⚠️ Select a playlist first.", "warning");
+        return;
+      }
+      const pl = PlaylistManager.getById(plId);
+      if (pl && PlaylistManager.addSong(plId, song)) {
+        showToast(`📂 Added "${song.title}" to playlist "${pl.name}"!`, "success");
+      }
+    });
+  }
+
+  const bindChipEvents = (chip) => {
     chip.addEventListener("click", (e) => {
       const delBtn = e.target && e.target.closest ? e.target.closest(".manual-cat-del") : null;
       if (delBtn) {
@@ -5381,12 +6104,14 @@ function openCategoryPickerModal(song) {
         ManualCategoryManager.deleteCustomCategory(delId);
         showToast("🗑️ Custom category deleted.", "info");
         closeModal();
-        openCategoryPickerModal(song);
+        openCategoryPickerModal(song, options);
         return;
       }
-      applyCategory(chip.dataset.catId);
+      // Highlight selection ONLY — wait for explicit Confirm click!
+      updatePendingUI(chip.dataset.catId);
     });
-  });
+  };
+  modal.querySelectorAll(".manual-cat-chip").forEach(bindChipEvents);
 
   const customInput = document.getElementById("newCustomCatInput");
   const addCustomBtn = document.getElementById("addCustomCatBtn");
@@ -5397,9 +6122,24 @@ function openCategoryPickerModal(song) {
       return;
     }
     const created = ManualCategoryManager.createCustomCategory(name);
-    if (created) {
-      applyCategory(created.id);
+    if (!created) {
+      showToast("⚠️ Please choose a valid category name.", "warning");
+      return;
     }
+    const grid = document.getElementById("manualCatGrid");
+    if (grid && !grid.querySelector(`.manual-cat-chip[data-cat-id="${created.id}"]`)) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "manual-cat-chip";
+      chip.dataset.catId = created.id;
+      chip.dataset.folder = created.folder;
+      chip.innerHTML = `<span>${escapeHTML(created.label)}</span><span class="manual-cat-del" data-del-id="${escapeAttr(created.id)}" title="Delete custom category">×</span>`;
+      grid.appendChild(chip);
+      bindChipEvents(chip);
+    }
+    if (customInput) customInput.value = "";
+    updatePendingUI(created.id);
+    showToast(`🏷️ Created "${created.folder}" — tap Confirm to assign.`, "info");
   };
   if (addCustomBtn) addCustomBtn.addEventListener("click", submitCustom);
   if (customInput) {
@@ -5409,8 +6149,106 @@ function openCategoryPickerModal(song) {
         submitCustom();
       }
     });
-    setTimeout(() => { try { customInput.focus(); } catch (_) {} }, 20);
   }
+}
+
+// ==========================================================================
+// SETTINGS, USAGE & PLAYLISTS MODAL CONTROLLERS
+// ==========================================================================
+function openSettingsModal() {
+  if (typeof document === "undefined") return;
+  const modal = document.getElementById("settingsUsageModal");
+  if (!modal) return;
+  modal.style.display = "flex";
+  const s = SettingsManager.getAll();
+  const bindVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  bindVal("settingBaseSeconds", s.baseSeconds);
+  bindVal("settingDailyLimitSeconds", s.dailyLimitSeconds);
+  bindVal("settingBatchDownloadLimit", s.batchDownloadLimit);
+  bindVal("settingPageSize", s.pageSize);
+  bindVal("settingDbSyncLimit", s.dbSyncLimit);
+  const qSel = document.getElementById("settingDownloadQuality");
+  if (qSel) qSel.value = AppState.downloadQuality || "320";
+  UsageTracker.refreshUI();
+}
+
+function renderPlaylistsModalList() {
+  if (typeof document === "undefined") return;
+  const listEl = document.getElementById("playlistsManagerList");
+  if (!listEl) return;
+  const playlists = PlaylistManager.getAll();
+  if (playlists.length === 0) {
+    listEl.innerHTML = `<div class="tab-empty-msg">No playlists created yet. Create one above — downloads use its exact name as the folder (e.g. <strong>Downloads/My Playlist/</strong>).</div>`;
+    return;
+  }
+  listEl.innerHTML = playlists.map(pl => {
+    const st = PlaylistManager.getDownloadStatus(pl.id);
+    return `
+      <div class="playlist-mgr-card" data-pl-id="${escapeAttr(pl.id)}">
+        <div class="playlist-mgr-info">
+          <strong style="color:#fff;">📂 ${escapeHTML(pl.name)}</strong>
+          <span style="font-size:0.75rem; color:var(--text-dim);">
+            ${st.total} song(s) • Folder: <code>Downloads/${escapeHTML(pl.folderName)}/</code> •
+            <span style="color:#86efac;">${st.verified} verified</span>${st.unverified > 0 ? ` • <span style="color:#fcd34d;">${st.unverified} unverified</span>` : ""}
+          </span>
+        </div>
+        <div class="playlist-mgr-actions">
+          <button type="button" class="btn btn-pill pl-play-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px;">▶ Play</button>
+          <button type="button" class="btn btn-pill pl-dl-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px;">⬇️ Download</button>
+          <button type="button" class="btn btn-pill pl-zip-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px;">📦 ZIP</button>
+          <button type="button" class="btn btn-pill pl-del-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px; color:#fca5a5;">🗑️</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll(".pl-play-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const songs = PlaylistManager.getPlaylistSongs(btn.dataset.plId);
+      if (songs.length === 0) { showToast("⚠️ Playlist is empty.", "info"); return; }
+      AppState.queue = songs;
+      AppState.currentSongIndex = 0;
+      playSong(songs[0], true);
+      const modal = document.getElementById("playlistsManagerModal");
+      if (modal) modal.style.display = "none";
+    });
+  });
+
+  listEl.querySelectorAll(".pl-dl-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const pl = PlaylistManager.getById(btn.dataset.plId);
+      const songs = PlaylistManager.getPlaylistSongs(btn.dataset.plId);
+      if (!pl || songs.length === 0) { showToast("⚠️ Playlist is empty.", "info"); return; }
+      await DownloadManager.downloadAll(songs, pl.name, false, { targetFolderName: pl.folderName });
+      renderPlaylistsModalList();
+    });
+  });
+
+  listEl.querySelectorAll(".pl-zip-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const pl = PlaylistManager.getById(btn.dataset.plId);
+      const songs = PlaylistManager.getPlaylistSongs(btn.dataset.plId);
+      if (!pl || songs.length === 0) { showToast("⚠️ Playlist is empty.", "info"); return; }
+      const safeName = sanitizeFolderName(pl.name).replace(/\s+/g, "_");
+      await downloadFavouritesAsZip(songs, `${safeName}.zip`, { overrideFolderName: pl.folderName });
+    });
+  });
+
+  listEl.querySelectorAll(".pl-del-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      PlaylistManager.remove(btn.dataset.plId);
+      renderPlaylistsModalList();
+      showToast("🗑️ Playlist removed.", "info");
+    });
+  });
+}
+
+function openPlaylistsModal() {
+  if (typeof document === "undefined") return;
+  const modal = document.getElementById("playlistsManagerModal");
+  if (!modal) return;
+  modal.style.display = "flex";
+  renderPlaylistsModalList();
 }
 
 
@@ -5709,7 +6547,7 @@ function renderContent() {
               <button id="downloadAllResultsBtn" class="download-all-btn" title="Download all ${totalCount} search results into their manual category folders">
                 <span>📥</span> Download All (${totalCount})
               </button>
-              <button id="downloadFolderZipResultsBtn" class="btn btn-pill" style="padding:7px 14px; font-size:0.8rem; background:rgba(168,85,247,0.22); border:1px solid rgba(168,85,247,0.5); color:#f3e8ff; cursor:pointer;" title="Download all ${totalCount} songs organized in Melody/, Kuthu/, Uncategorized/ folders inside a ZIP">
+              <button id="downloadFolderZipResultsBtn" class="btn btn-pill" style="padding:7px 14px; font-size:0.8rem; background:rgba(168,85,247,0.22); border:1px solid rgba(168,85,247,0.5); color:#f3e8ff; cursor:pointer;" title="Download all ${totalCount} songs organized into their manual category folders inside a ZIP">
                 <span>📦</span> Folder ZIP
               </button>
             </div>
@@ -6687,12 +7525,16 @@ function createSongCardHTML(song) {
         <p class="card-artist" title="${escapeAttr(song.artist)}">${escapeHTML(song.artist)}${movieBadge}</p>
         ${(() => {
           const catId = ManualCategoryManager.getCategory(song);
-          const def = ManualCategoryManager.getDefinition(catId);
-          const isAssigned = catId !== "uncategorized";
+          const def = catId ? ManualCategoryManager.getDefinition(catId) : null;
+          const isAssigned = Boolean(def);
+          const labelTxt = isAssigned ? def.label : "＋ Category";
+          const titleTxt = isAssigned
+            ? `Manual category: ${def.label} (Downloads/${def.folder}/) — Tap or long-press to change`
+            : "Long-press song or tap to assign a manual category";
           return `
             <div class="card-genre-wrap">
-              <button type="button" class="card-genre-badge card-category-picker-btn ${isAssigned ? 'is-assigned' : ''}" data-id="${escapeAttr(song.id)}" title="Manual category: ${escapeAttr(def.label)} (Downloads/${escapeAttr(def.folder)}/) — Tap to change" aria-label="Change category for ${escapeAttr(song.title)}">
-                ${escapeHTML(def.label)}
+              <button type="button" class="card-genre-badge card-category-picker-btn ${isAssigned ? 'is-assigned' : 'is-unassigned'}" data-id="${escapeAttr(song.id)}" title="${escapeAttr(titleTxt)}" aria-label="${escapeAttr(titleTxt)}">
+                ${escapeHTML(labelTxt)}
               </button>
             </div>
           `;
@@ -6750,9 +7592,66 @@ function attachCardListeners(pool = []) {
     btn.addEventListener("click", handlePlay);
   });
 
-  // Entire Card Click plays track
+  // Entire Card Click plays track + 500ms Long-Press / Right-Click opens Manual Category Selection Popup!
   document.querySelectorAll(".song-card").forEach(card => {
+    let longPressTimer = null;
+    let longPressFired = false;
+    let startX = 0;
+    let startY = 0;
+
+    const cancelLongPress = () => {
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+    };
+
+    card.addEventListener("touchstart", (e) => {
+      if (e.target.closest("button") || e.target.closest("a") || e.target.closest("input")) return;
+      longPressFired = false;
+      const touch = e.touches && e.touches[0];
+      startX = touch ? touch.clientX : 0;
+      startY = touch ? touch.clientY : 0;
+      cancelLongPress();
+      longPressTimer = setTimeout(() => {
+        longPressFired = true;
+        const song = getSongById(card.dataset.id);
+        if (song) {
+          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+            try { navigator.vibrate(25); } catch (_) {}
+          }
+          openCategoryPickerModal(song);
+        }
+      }, 500);
+    }, { passive: true });
+
+    card.addEventListener("touchmove", (e) => {
+      if (!longPressTimer) return;
+      const touch = e.touches && e.touches[0];
+      if (!touch) return;
+      if (Math.abs(touch.clientX - startX) > 10 || Math.abs(touch.clientY - startY) > 10) {
+        cancelLongPress();
+      }
+    }, { passive: true });
+
+    card.addEventListener("touchend", cancelLongPress, { passive: true });
+    card.addEventListener("touchcancel", cancelLongPress, { passive: true });
+
+    card.addEventListener("contextmenu", (e) => {
+      if (e.target.closest("input") || e.target.closest("textarea")) return;
+      e.preventDefault();
+      cancelLongPress();
+      const song = getSongById(card.dataset.id);
+      if (song) openCategoryPickerModal(song);
+    });
+
     card.addEventListener("click", (e) => {
+      if (longPressFired) {
+        longPressFired = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.target.closest("button") || e.target.closest("a") || e.target.closest("input")) return;
       const now = Date.now();
       if (now - lastPlayTriggerTime < 300) return;
@@ -8109,16 +9008,35 @@ const DownloadManager = {
       return Promise.resolve(true);
     }
 
+    // Requirement 3: Ask user to manually assign a category BEFORE downloading an unassigned individual song!
+    const skipCategoryPrompt = Boolean(
+      (arguments.length >= 4 && arguments[3] && arguments[3].skipCategoryPrompt) ||
+      (arguments.length >= 4 && arguments[3] && arguments[3].targetFolderName)
+    );
+    const explicitFolderName = (arguments.length >= 4 && arguments[3] && arguments[3].targetFolderName) ? arguments[3].targetFolderName : "";
+    if (!skipCategoryPrompt && !ManualCategoryManager.hasCategory(song)) {
+      if (typeof openCategoryPickerModal === "function" && typeof document !== "undefined") {
+        showToast(`📁 Choose a category for "${song.title || 'Song'}" before downloading.`, "info");
+        openCategoryPickerModal(song, {
+          requireCategory: true,
+          onConfirm: () => {
+            this._executeDownload({ song, triggerBtn, isBatch: false, targetFolderName: explicitFolderName });
+          }
+        });
+      }
+      return Promise.resolve(false);
+    }
+
     // Unstick any residual disabled or downloading state on the trigger button
     if (triggerBtn) {
       triggerBtn.disabled = false;
       triggerBtn.classList.remove("is-downloading");
     }
 
-    return this._executeDownload({ song, triggerBtn, isBatch: false });
+    return this._executeDownload({ song, triggerBtn, isBatch: false, targetFolderName: explicitFolderName });
   },
 
-  async downloadAll(songsList, label = "Collection", force = false) {
+  async downloadAll(songsList, label = "Collection", force = false, options = {}) {
     if (!Array.isArray(songsList) || songsList.length === 0) {
       showToast("⚠️ No songs available to download.", "warning");
       return;
@@ -8156,8 +9074,10 @@ const DownloadManager = {
       return;
     }
 
-    const batchList = newSongsToDownload.slice(0, 50);
+    const maxBatch = (typeof SettingsManager !== "undefined") ? SettingsManager.get("batchDownloadLimit") : 50;
+    const batchList = newSongsToDownload.slice(0, maxBatch);
     const total = batchList.length;
+    const targetFolderName = (options && options.targetFolderName) ? sanitizeFolderName(options.targetFolderName) : "";
 
     this.cancelBatchRequested = false;
     const msg = alreadySavedCount > 0
@@ -8177,7 +9097,8 @@ const DownloadManager = {
       isBatch: true,
       batchIndex: idx + 1,
       batchTotal: total,
-      batchLabel: label
+      batchLabel: label,
+      targetFolderName
     }));
 
     if (!this.isProcessing) {
@@ -8222,7 +9143,7 @@ const DownloadManager = {
   },
 
   async _executeDownload(task) {
-    const { song, triggerBtn, isBatch, batchIndex, batchTotal } = task;
+    const { song, triggerBtn, isBatch, batchIndex, batchTotal, targetFolderName: explicitPlaylistFolder } = task;
     if (!song) return false;
 
     const songId = song.id ? String(song.id) : `${song.title || "unknown"}_${song.artist || "unknown"}`;
@@ -8338,16 +9259,18 @@ const DownloadManager = {
       }
 
       if (arrayBuf && arrayBuf.byteLength > 0) {
-        // Resolve manual category folder (100% user-assigned — NEVER auto-guessed!)
-        const targetFolder = ManualCategoryManager.getFolderName(song);
+        // Use exact playlist folder name if downloading from a named playlist; otherwise use the manually assigned category folder!
+        const targetFolder = explicitPlaylistFolder
+          ? sanitizeFolderName(explicitPlaylistFolder)
+          : (ManualCategoryManager.getFolderName(song) || "Songs");
         // Wrap arrayBuffer into explicit application/octet-stream blob
         const octetBlob = new Blob([arrayBuf], { type: "application/octet-stream" });
 
         // If user connected a Downloads folder (File System Access API on Desktop Chrome/Edge),
-        // automatically create Downloads/<Category>/ and write without overwriting existing files!
+        // automatically create Downloads/<Category or Playlist>/ and write without overwriting existing files!
         let folderSaveResult = { savedDirectly: false };
         if (DownloadFolderManager.rootDirHandle) {
-          folderSaveResult = await DownloadFolderManager.saveBlobToCategoryFolder(octetBlob, `${safeFilename}.m4a`, song);
+          folderSaveResult = await DownloadFolderManager.saveBlobToNamedFolder(octetBlob, `${safeFilename}.m4a`, targetFolder);
         }
 
         if (folderSaveResult.savedDirectly) {
@@ -9898,7 +10821,7 @@ async function downloadFavouritesSequentially(songsToDownload, label = "Favourit
   return { completed, failed, isCancelled };
 }
 
-async function downloadFavouritesAsZip(songsToDownload, zipFilename = "Pranesh_Music_Hub_Favourites.zip") {
+async function downloadFavouritesAsZip(songsToDownload, zipFilename = "Pranesh_Music_Hub_Favourites.zip", options = {}) {
   if (!songsToDownload || songsToDownload.length === 0) {
     showToast("No favourite songs to download.");
     return;
@@ -9968,8 +10891,10 @@ async function downloadFavouritesAsZip(songsToDownload, zipFilename = "Pranesh_M
       const safeTitle = (song.title || "Song").replace(/[/\\?%*:|"<>]/g, "").trim().substring(0, 80);
       const safeArtist = (song.artist || "Pranesh Hub").replace(/[/\\?%*:|"<>]/g, "").trim().substring(0, 60);
       const ext = (targetUrl.includes(".mp3") || !targetUrl.includes(".mp4")) ? "mp3" : "m4a";
-      // Strictly use the manually assigned category folder (defaults to "Uncategorized")
-      const categoryFolder = ManualCategoryManager.getFolderName(song);
+      // Use exact playlist name folder if specified; otherwise manually assigned category folder (never "Uncategorized" label!)
+      const categoryFolder = (options && options.overrideFolderName)
+        ? sanitizeFolderName(options.overrideFolderName)
+        : (ManualCategoryManager.getFolderName(song) || "Songs");
       let candidateName = `${safeTitle} - ${safeArtist}.${ext}`;
       let fullZipPath = `${categoryFolder}/${candidateName}`;
       let dupIdx = 1;
@@ -10471,7 +11396,7 @@ var ImportCenterManager = {
             dupesCount = dupes.length;
             const failed = await MusicDB.getFailed();
             failedCount = failed.length;
-            dbStatus = MusicDB.useFallback ? "High-Speed In-Memory Fallback" : "IndexedDB (PraneshMusicHubDB v1) Healthy";
+            dbStatus = MusicDB.useFallback ? "High-Speed In-Memory Fallback" : "IndexedDB (PraneshMusicHubDB v2) Healthy";
           } catch (e) {
             dbStatus = "Storage Error: " + e.message;
           }
@@ -10489,7 +11414,8 @@ var ImportCenterManager = {
         if (typeof MusicDB !== "undefined" && typeof MusicDB.putSong === "function") {
           showToast("💾 Synchronizing master tracks to persistent storage...", "info");
           let count = 0;
-          for (let i = 0; i < Math.min(AppState.masterSongs.length, 5000); i++) {
+          const syncLimit = (typeof SettingsManager !== "undefined") ? SettingsManager.get("dbSyncLimit") : 5000;
+          for (let i = 0; i < Math.min(AppState.masterSongs.length, syncLimit); i++) {
             await MusicDB.putSong(AppState.masterSongs[i]);
             count++;
           }
@@ -10722,11 +11648,12 @@ var ImportCenterManager = {
       const lang = s.language || "Tamil";
       langCounts[lang] = (langCounts[lang] || 0) + 1;
 
-      const genres = Array.isArray(s.genres) ? s.genres : [s.type || "melody"];
-      for (const g of genres) {
-        if (g && g !== "soundtrack" && g !== "independent") {
-          genreCounts[g] = (genreCounts[g] || 0) + 1;
-        }
+      // Strictly manual categories only — NEVER auto-categorize or default to "melody"!
+      const manualCatId = ManualCategoryManager.getCategory(s);
+      if (manualCatId) {
+        const def = ManualCategoryManager.getDefinition(manualCatId);
+        const catLabel = def ? def.folder : manualCatId;
+        genreCounts[catLabel] = (genreCounts[catLabel] || 0) + 1;
       }
     }
 
@@ -10801,6 +11728,12 @@ if (typeof window !== "undefined") {
   window.GENRE_DEFINITIONS = GENRE_DEFINITIONS;
   window.analyzeSongGenre = analyzeSongGenre;
   window.ManualCategoryManager = ManualCategoryManager;
+  window.SettingsManager = SettingsManager;
+  window.UsageTracker = UsageTracker;
+  window.PlaylistManager = PlaylistManager;
+  window.openSettingsModal = openSettingsModal;
+  window.openPlaylistsModal = openPlaylistsModal;
+  window.refreshCategoryFilterDropdowns = refreshCategoryFilterDropdowns;
   window.DownloadFolderManager = DownloadFolderManager;
   window.openCategoryPickerModal = openCategoryPickerModal;
   window.isSongDownloaded = isSongDownloaded;
