@@ -1026,11 +1026,35 @@ def stream_song(song_id):
         return redirect(audio_url, code=302)
 
 
+def get_unique_download_path(directory, base_filename, ext=".mp3"):
+    """Return a non-overwriting path inside directory (appends ' (1)', ' (2)', ... if file exists)."""
+    os.makedirs(directory, exist_ok=True)
+    candidate = os.path.join(directory, f"{base_filename}{ext}")
+    counter = 1
+    while os.path.exists(candidate) and counter < 1000:
+        candidate = os.path.join(directory, f"{base_filename} ({counter}){ext}")
+        counter += 1
+    return candidate
+
+
+def sanitize_manual_folder_py(raw_category):
+    """Strictly sanitize the user-assigned manual category name. Defaults to 'Uncategorized'."""
+    if not raw_category:
+        return "Uncategorized"
+    cleaned = re.sub(r'[\\/*?:"<>|]+', "", str(raw_category)).replace("..", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:60]
+    return cleaned if cleaned else "Uncategorized"
+
+
 @app.route("/api/download/<song_id>")
 def download_song(song_id):
     """
-    Direct 1-click MP3 download with ffmpeg conversion and ID3 tags.
+    Direct 1-click MP3 download organized into downloads/<ManualCategory>/ (never auto-guessed!).
     """
+    manual_cat = sanitize_manual_folder_py(request.args.get("category", ""))
+    target_dir = os.path.join(DOWNLOAD_DIR, manual_cat)
+    os.makedirs(target_dir, exist_ok=True)
+
     # 1. Built-in songs
     built_in = next((s for s in SONGS_CATALOGUE if s["id"] == song_id), None)
     if built_in:
@@ -1044,12 +1068,12 @@ def download_song(song_id):
                 download_name=f"{safe_title}.mp3"
             )
 
-    # 2. Cached MP3
-    cached_mp3 = os.path.join(DOWNLOAD_DIR, f"{song_id}.mp3")
+    # 2. Cached MP3 organized under downloads/<ManualCategory>/ (never overwrites existing file!)
     meta = song_meta_cache.get(song_id, {})
     title = meta.get("title") or "Music"
     artist = meta.get("artist") or "Pranesh Hub"
-    safe_title = re.sub(r'[\\/*?:"<>|]', "", f"{title} - {artist}")[:70]
+    safe_title = re.sub(r'[\\/*?:"<>|]', "", f"{title} - {artist}")[:70].strip() or song_id
+    cached_mp3 = os.path.join(target_dir, f"{safe_title}.mp3")
 
     if os.path.exists(cached_mp3) and os.path.getsize(cached_mp3) > 50000:
         return send_file(
@@ -1058,6 +1082,9 @@ def download_song(song_id):
             as_attachment=True,
             download_name=f"{safe_title}.mp3"
         )
+
+    # Prevent accidental overwrite if converting anew
+    cached_mp3 = get_unique_download_path(target_dir, safe_title, ".mp3")
 
     # 3. Convert online audio URL to MP3 via ffmpeg
     audio_url = stream_url_cache.get(song_id) or meta.get("audio_url")

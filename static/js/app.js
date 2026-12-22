@@ -609,17 +609,27 @@ function setupEventListeners() {
     });
   }
 
-  // Clear Search Button
+  // Instant Clear Search Button (0ms synchronous clearing + abort ALL pending requests & timers)
   if (DOM.clearSearchBtn) {
     DOM.clearSearchBtn.addEventListener("click", (e) => {
       e.preventDefault();
+      e.stopPropagation();
       clearTimeout(searchInputDebounceTimer);
-      hideSearchSuggestions();
+      clearTimeout(AppState.searchDebounceTimer);
+      clearTimeout(AppState.searchDebounceTimer2);
+      clearTimeout(AppState.inputAutoCorrectTimer);
+      // Immediately clear input text and hide X button & dropdown for 0ms visual feedback
       if (DOM.searchInput) {
         DOM.searchInput.value = "";
-        DOM.searchInput.focus();
       }
+      DOM.clearSearchBtn.style.display = "none";
+      hideSearchSuggestions();
+      // Cancel all pending network searches & invalidate stale responses immediately
       executeSearch("");
+      // Keep search bar focused & immediately ready for the next search
+      if (DOM.searchInput && typeof DOM.searchInput.focus === "function") {
+        try { DOM.searchInput.focus({ preventScroll: true }); } catch (_) { DOM.searchInput.focus(); }
+      }
     });
   }
 
@@ -4277,493 +4287,464 @@ function markSongDownloaded(songOrId) {
 }
 
 // ==========================================================================
-// Comprehensive Tamil & Global Genre Definitions & Classification Engine
 // ==========================================================================
+// 100% MANUAL SONG CATEGORIZATION & CATEGORY-BASED DOWNLOAD FOLDER MANAGER
+// Automatic categorization is COMPLETELY REMOVED.
+// Every song remains "Uncategorized" until the user manually assigns one.
+// ==========================================================================
+const MANUAL_CATEGORIES_STORAGE_KEY = "pranesh_hub_manual_categories";
+const CUSTOM_CATEGORIES_STORAGE_KEY = "pranesh_hub_custom_categories";
+
 const GENRE_DEFINITIONS = {
-  all: { id: "all", label: "✨ All Favourites", icon: "✨" },
-  melody: { id: "melody", label: "❤️ Melody", icon: "❤️" },
-  kuthu: { id: "kuthu", label: "🔥 Kuthu / Dappankuthu", icon: "🔥" },
-  folk: { id: "folk", label: "🥁 Folk", icon: "🥁" },
-  folk_dance: { id: "folk_dance", label: "💃 Folk Dance", icon: "💃" },
-  gaana: { id: "gaana", label: "🪘 Gaana", icon: "🪘" },
-  love: { id: "love", label: "💖 Love", icon: "💖" },
-  romantic: { id: "romantic", label: "🌹 Romantic", icon: "🌹" },
-  sad_melody: { id: "sad_melody", label: "💔 Sad Melody", icon: "💔" },
-  rap: { id: "rap", label: "🎤 Rap", icon: "🎤" },
-  hiphop: { id: "hiphop", label: "🎧 Hip-Hop", icon: "🎧" },
-  classical: { id: "classical", label: "🪕 Classical / Carnatic", icon: "🪕" },
-  devotional: { id: "devotional", label: "🕉️ Devotional", icon: "🕉️" },
-  motivational: { id: "motivational", label: "⚡ Motivational / Anthem", icon: "⚡" },
-  western: { id: "western", label: "🎸 Western / Pop / Rock", icon: "🎸" },
-  instrumental: { id: "instrumental", label: "🎹 Instrumental", icon: "🎹" },
-  fusion: { id: "fusion", label: "✨ Fusion", icon: "✨" },
-  independent_album: { id: "independent_album", label: "💿 Independent Album", icon: "💿" },
-  film_album: { id: "film_album", label: "🎬 Film Album", icon: "🎬" },
-  needs_verification: { id: "needs_verification", label: "❓ Needs Verification", icon: "❓" }
+  all: { id: "all", label: "✨ All Songs", folder: "All", icon: "✨" },
+  uncategorized: { id: "uncategorized", label: "🏷️ Uncategorized", folder: "Uncategorized", icon: "🏷️" },
+  melody: { id: "melody", label: "❤️ Melody", folder: "Melody", icon: "❤️" },
+  kuthu: { id: "kuthu", label: "🔥 Kuthu", folder: "Kuthu", icon: "🔥" },
+  folk: { id: "folk", label: "🥁 Folk", folder: "Folk", icon: "🥁" },
+  folk_dance: { id: "folk_dance", label: "💃 Folk Dance", folder: "Folk Dance", icon: "💃" },
+  gaana: { id: "gaana", label: "🪘 Gaana", folder: "Gaana", icon: "🪘" },
+  love: { id: "love", label: "💖 Love", folder: "Love", icon: "💖" },
+  romantic: { id: "romantic", label: "🌹 Romantic", folder: "Romantic", icon: "🌹" },
+  sad_melody: { id: "sad_melody", label: "💔 Sad", folder: "Sad", icon: "💔" },
+  rap: { id: "rap", label: "🎤 Rap", folder: "Rap", icon: "🎤" },
+  hiphop: { id: "hiphop", label: "🎧 Hip-Hop", folder: "Hip-Hop", icon: "🎧" },
+  classical: { id: "classical", label: "🪕 Classical", folder: "Classical", icon: "🪕" },
+  devotional: { id: "devotional", label: "🕉️ Devotional", folder: "Devotional", icon: "🕉️" },
+  motivational: { id: "motivational", label: "⚡ Motivational", folder: "Motivational", icon: "⚡" },
+  western: { id: "western", label: "🎸 Western", folder: "Western", icon: "🎸" },
+  instrumental: { id: "instrumental", label: "🎹 Instrumental", folder: "Instrumental", icon: "🎹" },
+  fusion: { id: "fusion", label: "✨ Fusion", folder: "Fusion", icon: "✨" },
+  independent_album: { id: "independent_album", label: "💿 Independent Album", folder: "Independent Album", icon: "💿" },
+  film_album: { id: "film_album", label: "🎬 Album", folder: "Album", icon: "🎬" }
+};
+
+function sanitizeFolderName(name) {
+  const cleaned = String(name || "")
+    .replace(/[/\\?%*:|"<>]/g, "")
+    .replace(/\.\./g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .substring(0, 60);
+  return cleaned || "Uncategorized";
+}
+
+function slugifyCategoryId(name) {
+  return String(name || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9\u0B80-\u0BFF]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .substring(0, 48) || `cat_${Date.now()}`;
+}
+
+const ManualCategoryManager = {
+  _assignments: null,
+  _customCategories: null,
+
+  _load() {
+    if (this._assignments === null) {
+      const raw = safeGetStorage(MANUAL_CATEGORIES_STORAGE_KEY, {});
+      this._assignments = (raw && typeof raw === "object" && !Array.isArray(raw)) ? { ...raw } : {};
+    }
+    if (this._customCategories === null) {
+      const rawCustom = safeGetStorage(CUSTOM_CATEGORIES_STORAGE_KEY, []);
+      this._customCategories = Array.isArray(rawCustom) ? rawCustom.filter(c => c && c.id && c.label) : [];
+    }
+  },
+
+  _saveAssignments() {
+    safeSetStorage(MANUAL_CATEGORIES_STORAGE_KEY, this._assignments || {});
+  },
+
+  _saveCustom() {
+    safeSetStorage(CUSTOM_CATEGORIES_STORAGE_KEY, this._customCategories || []);
+  },
+
+  getAllCategories() {
+    this._load();
+    const builtInKeys = [
+      "uncategorized", "melody", "kuthu", "love", "romantic", "sad_melody",
+      "folk", "folk_dance", "gaana", "rap", "hiphop", "classical",
+      "devotional", "motivational", "western", "instrumental", "fusion",
+      "independent_album", "film_album"
+    ];
+    const list = builtInKeys.map(k => ({ ...GENRE_DEFINITIONS[k], isCustom: false }));
+    for (const c of this._customCategories) {
+      if (!GENRE_DEFINITIONS[c.id]) {
+        list.push({
+          id: c.id,
+          label: `${c.icon || "🏷️"} ${c.name || c.label.replace(/^🏷️\s*/, "")}`,
+          folder: sanitizeFolderName(c.folder || c.name || c.label),
+          icon: c.icon || "🏷️",
+          isCustom: true
+        });
+      }
+    }
+    return list;
+  },
+
+  getDefinition(catId) {
+    this._load();
+    if (!catId || catId === "uncategorized") return GENRE_DEFINITIONS.uncategorized;
+    if (GENRE_DEFINITIONS[catId]) return GENRE_DEFINITIONS[catId];
+    const custom = this._customCategories.find(c => c.id === catId);
+    if (custom) {
+      return {
+        id: custom.id,
+        label: `${custom.icon || "🏷️"} ${custom.name || custom.label}`,
+        folder: sanitizeFolderName(custom.folder || custom.name || custom.label),
+        icon: custom.icon || "🏷️",
+        isCustom: true
+      };
+    }
+    return GENRE_DEFINITIONS.uncategorized;
+  },
+
+  getCategory(songOrId) {
+    this._load();
+    const id = (typeof songOrId === "string" || typeof songOrId === "number")
+      ? String(songOrId)
+      : (songOrId && songOrId.id ? String(songOrId.id) : "");
+    if (!id) return "uncategorized";
+    const assigned = this._assignments[id];
+    if (!assigned || assigned === "uncategorized") return "uncategorized";
+    // Verify custom category still exists; otherwise treat safely as uncategorized
+    if (GENRE_DEFINITIONS[assigned] || this._customCategories.some(c => c.id === assigned)) {
+      return assigned;
+    }
+    return "uncategorized";
+  },
+
+  getFolderName(songOrId) {
+    const catId = this.getCategory(songOrId);
+    const def = this.getDefinition(catId);
+    return sanitizeFolderName(def.folder || "Uncategorized");
+  },
+
+  setCategory(songOrId, catId) {
+    this._load();
+    const id = (typeof songOrId === "string" || typeof songOrId === "number")
+      ? String(songOrId)
+      : (songOrId && songOrId.id ? String(songOrId.id) : "");
+    if (!id) return "uncategorized";
+
+    if (!catId || catId === "uncategorized") {
+      delete this._assignments[id];
+      this._saveAssignments();
+      return "uncategorized";
+    }
+    this._assignments[id] = catId;
+    this._saveAssignments();
+    return catId;
+  },
+
+  removeCategory(songOrId) {
+    return this.setCategory(songOrId, "uncategorized");
+  },
+
+  createCustomCategory(rawName) {
+    this._load();
+    const cleanName = sanitizeFolderName(rawName);
+    if (!cleanName || cleanName.toLowerCase() === "uncategorized" || cleanName.toLowerCase() === "all") {
+      return null;
+    }
+    // Check if an existing built-in or custom category matches by folder name (case-insensitive)
+    const lower = cleanName.toLowerCase();
+    const existing = this.getAllCategories().find(c => (c.folder || "").toLowerCase() === lower);
+    if (existing) return existing;
+
+    const id = slugifyCategoryId(cleanName);
+    const entry = {
+      id,
+      name: cleanName,
+      label: `🏷️ ${cleanName}`,
+      folder: cleanName,
+      icon: "🏷️",
+      isCustom: true
+    };
+    this._customCategories.push(entry);
+    this._saveCustom();
+    return entry;
+  },
+
+  deleteCustomCategory(catId) {
+    this._load();
+    if (!catId || GENRE_DEFINITIONS[catId]) return false;
+    this._customCategories = this._customCategories.filter(c => c.id !== catId);
+    let changed = false;
+    for (const songId of Object.keys(this._assignments)) {
+      if (this._assignments[songId] === catId) {
+        delete this._assignments[songId];
+        changed = true;
+      }
+    }
+    this._saveCustom();
+    if (changed) this._saveAssignments();
+    return true;
+  },
+
+  getAssignmentsMap() {
+    this._load();
+    return { ...this._assignments };
+  }
+};
+
+// Category-Based Download Folder Manager (File System Access API + Collision Prevention + Folder ZIP fallback)
+const DownloadFolderManager = {
+  rootDirHandle: null,
+
+  supportsDirectoryPicker() {
+    return typeof window !== "undefined" && typeof window.showDirectoryPicker === "function";
+  },
+
+  async pickDownloadsFolder() {
+    if (!this.supportsDirectoryPicker()) {
+      showToast("ℹ️ Your browser saves downloads directly to your Downloads folder. Use 'Download All (Folder ZIP)' to get Melody/, Kuthu/, and custom category folders on Android!", "info");
+      return null;
+    }
+    try {
+      const handle = await window.showDirectoryPicker({ mode: "readwrite" });
+      this.rootDirHandle = handle;
+      if (typeof MusicDB !== "undefined" && typeof MusicDB.putSetting === "function") {
+        MusicDB.putSetting("downloads_dir_handle", handle).catch(() => {});
+      }
+      showToast(`📁 Connected folder "${handle.name}". Songs will save into ${handle.name}/<Category>/!`, "success");
+      return handle;
+    } catch (err) {
+      if (err && err.name !== "AbortError") {
+        showToast(`⚠️ Could not access folder: ${err.message || err}`, "warning");
+      }
+      return null;
+    }
+  },
+
+  async getUniqueFileHandle(dirHandle, filename) {
+    const dotIdx = filename.lastIndexOf(".");
+    const base = dotIdx > 0 ? filename.substring(0, dotIdx) : filename;
+    const ext = dotIdx > 0 ? filename.substring(dotIdx) : "";
+    let candidate = filename;
+    let counter = 1;
+    while (counter < 1000) {
+      try {
+        await dirHandle.getFileHandle(candidate, { create: false });
+        // File already exists — do NOT overwrite! Append (1), (2), etc.
+        candidate = `${base} (${counter})${ext}`;
+        counter++;
+      } catch (err) {
+        // NotFoundError means filename is available
+        if (err && err.name === "NotFoundError") {
+          const handle = await dirHandle.getFileHandle(candidate, { create: true });
+          return { handle, finalFilename: candidate };
+        }
+        throw err;
+      }
+    }
+    const fallbackName = `${base} (${Date.now()})${ext}`;
+    const handle = await dirHandle.getFileHandle(fallbackName, { create: true });
+    return { handle, finalFilename: fallbackName };
+  },
+
+  async saveBlobToCategoryFolder(blob, filename, songOrId) {
+    if (!this.rootDirHandle) return { savedDirectly: false };
+    try {
+      // Check/request write permission if needed
+      if (typeof this.rootDirHandle.queryPermission === "function") {
+        let perm = await this.rootDirHandle.queryPermission({ mode: "readwrite" });
+        if (perm !== "granted" && typeof this.rootDirHandle.requestPermission === "function") {
+          perm = await this.rootDirHandle.requestPermission({ mode: "readwrite" });
+        }
+        if (perm !== "granted") return { savedDirectly: false };
+      }
+
+      const folderName = ManualCategoryManager.getFolderName(songOrId);
+      const categoryDir = await this.rootDirHandle.getDirectoryHandle(folderName, { create: true });
+      const { handle, finalFilename } = await this.getUniqueFileHandle(categoryDir, filename);
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return {
+        savedDirectly: true,
+        folderName,
+        finalFilename,
+        fullPath: `${this.rootDirHandle.name}/${folderName}/${finalFilename}`
+      };
+    } catch (err) {
+      console.warn("[DownloadFolderManager] Direct folder save notice:", err.message || err);
+      return { savedDirectly: false, error: err.message || String(err) };
+    }
+  }
 };
 
 function renderFavTypeOptionsHTML(activeType = "all") {
-  const keys = [
-    "all", "melody", "kuthu", "folk", "folk_dance", "gaana",
-    "love", "romantic", "sad_melody", "rap", "hiphop", "classical",
-    "devotional", "motivational", "western", "instrumental", "fusion",
-    "independent_album", "film_album", "needs_verification"
-  ];
-  return keys.map(k => {
-    const def = GENRE_DEFINITIONS[k];
-    const isSel = (activeType === k || (!activeType && k === "all"));
-    return `<option value="${def.id}" ${isSel ? "selected" : ""}>${def.label}</option>`;
+  const cats = [{ id: "all", label: "✨ All Songs" }, ...ManualCategoryManager.getAllCategories()];
+  return cats.map(def => {
+    const isSel = (activeType === def.id || (!activeType && def.id === "all"));
+    return `<option value="${escapeAttr(def.id)}" ${isSel ? "selected" : ""}>${escapeHTML(def.label)}</option>`;
   }).join("");
 }
 
-// Analyzes every song individually using actual audio characteristics, lyrics, original source, movie/album info, singer, and composition
+// 100% Manual Only: NEVER analyzes song title, lyrics, metadata, or audio!
+// Returns ONLY the category explicitly assigned by the user, or "uncategorized".
 function analyzeSongGenre(song) {
   if (!song) {
     return {
-      primary: "needs_verification",
-      label: GENRE_DEFINITIONS.needs_verification.label,
+      primary: "uncategorized",
+      label: GENRE_DEFINITIONS.uncategorized.label,
+      folder: "Uncategorized",
       secondary: [],
-      badges: [GENRE_DEFINITIONS.needs_verification.label]
+      badges: [GENRE_DEFINITIONS.uncategorized.label],
+      isManual: false
     };
   }
-
-  const title = (song.title || song.name || "").trim().toLowerCase();
-  const artist = (song.artist || song.singer || "").trim().toLowerCase();
-  const album = (song.album || song.movie || "").trim().toLowerCase();
-  const songType = (song.type || "").trim().toLowerCase();
-  const tags = Array.isArray(song.tags) ? song.tags.map(t => String(t).toLowerCase()) : [];
-  const tagsStr = tags.join(" ");
-  const source = (song.source || "").toLowerCase();
-  const category = (song.category || "").toLowerCase();
-
-  // Rule 12: If reliable information is unavailable, mark as "Needs Verification" instead of guessing
-  const isTitleMissingOrGeneric = !title || title === "unknown" || title === "track 01" || title === "track" || title === "untitled" || /^(audio|track|song|unknown)\s*\d*$/i.test(title);
-  const isArtistMissing = !artist || artist === "unknown" || artist === "unknown artist";
-  const isAlbumMissing = !album || album === "unknown" || album === "unknown album";
-  if (isTitleMissingOrGeneric && isArtistMissing && isAlbumMissing) {
-    return {
-      primary: "needs_verification",
-      label: GENRE_DEFINITIONS.needs_verification.label,
-      secondary: [],
-      badges: [GENRE_DEFINITIONS.needs_verification.label]
-    };
-  }
-
-  const combined = `${title} ${artist} ${album} ${tagsStr} ${source} ${category} ${songType}`;
-  const titleAndTags = `${title} ${tagsStr}`;
-
-  // 1. Film Soundtrack vs Independent Album Check (Rule 8)
-  const hasFilmMarker =
-    /\b(from\s+["']|movie|soundtrack|film)\b/i.test(title) ||
-    tags.some(t => t.includes("movie") || t.includes("soundtrack") || t.includes("film")) ||
-    Boolean(song.movie);
-
-  const isIndependentConfirmed =
-    !hasFilmMarker && (
-      album === "single" ||
-      album.includes("independent") ||
-      album.includes("indie") ||
-      album.includes("private album") ||
-      album.includes("music video") ||
-      album.includes("think indie") ||
-      album.includes("sony music south indie") ||
-      album.includes("sony indie") ||
-      album.includes("noise and grains") ||
-      source.includes("indie") ||
-      category.includes("indie") ||
-      category.includes("private album") ||
-      tags.some(t => t.includes("independent") || t.includes("indie")) ||
-      /\b(kanavu kaangatha|kutty pattas|enjoy enjaami|orasaadha|asku maaro|bodhai|goli soda indie)\b/i.test(combined)
-    );
-
-  const isFilmSoundtrack =
-    !isIndependentConfirmed &&
-    (hasFilmMarker || (Boolean(album) && album !== "unknown" && album !== "soundtrack" && !album.includes("spotify")));
-
-  // 2. Devotional Check: Must have authentic devotional themes, not merely singer's name having Krishna/Shiva
-  const hasDevotionalTitleOrTags =
-    /\b(bhajan|stotram|bhakthi|kavasam|suprabhatam|thaipusam|namavali|aarti|chalisa|slokam|keerthanai|om namah shivaya|harivarasanam|kandha sashti|kanda sashti|vinayagar|ganapathi|ayyappa|ayyappan|amman pattu|murugan pattu|vinayagar agaval)\b/i.test(titleAndTags) ||
-    /\b(murugan|shiva|sivan|amman|vinayagar|ganesha|ayyappa|ayyappan|perumal)\b/i.test(title);
-
-  const hasDevotionalArtist =
-    /\b(veeramanidasan|mahanadhi shobana|srihari|bombay saradha|t\.m\.s devotional)\b/i.test(artist);
-
-  const isDevotional =
-    songType === "devotional" ||
-    category.includes("devotional") ||
-    tags.includes("devotional") ||
-    hasDevotionalArtist ||
-    (hasDevotionalTitleOrTags && songType !== "kuthu" && songType !== "rap" && songType !== "edm");
-
-  // 3. Classical / Carnatic Check
-  const hasClassicalKeywords = /\b(carnatic|classical|raga|varnam|thillana|kriti|semiclassical)\b/i.test(combined);
-  const isClassical = hasClassicalKeywords || (!isFilmSoundtrack && /\b(ms subbulakshmi|sudha ragunathan|nithyasree mahadevan|kadri gopalnath|mandolin srinivas|aruna sairam|sanjay subrahmanyan)\b/i.test(artist));
-
-  // 4. Gaana Check
-  const isGaana =
-    /\b(gaana|marana gaana|danga maari|tasakku tasakku|local gaana|north madras)\b/i.test(combined) ||
-    /\b(gana bala|marana gaana viji|gana ulaganathan|gana prabha|gana stephen|isaivani)\b/i.test(artist);
-
-  // 5. Folk Dance Check
-  const isFolkDance =
-    /\b(karagattam|oyilattam|dappu dance|parai aattam|folk dance|kummi|kummi pattu|thiruvizha dance)\b/i.test(combined);
-
-  // 6. Kuthu / Dappankuthu Check
-  const isKuthu =
-    songType === "kuthu" ||
-    tags.includes("kuthu") ||
-    tags.includes("dappankuthu") ||
-    /\b(kuthu|dappankuthu|dappan|thara local|mass beat|marana mass|party dance|fast beat|fastbeat|dance beat|aaluma doluma|vaathi coming|naa ready|appadi podu|jalabulajangu|kurchi madathapetti|local boys|neruppu koothadikkuthu|arabic kuthu|rowdy baby)\b/i.test(combined);
-
-  // 7. Motivational / Anthem Check (Checked against title and tags to prevent movie title collisions)
-  const isMotivational =
-    /\b(motivational|anthem|uyirthezhum|thee thalapathy|singapenney|survivor|arjunar villu|oruvan oruvan)\b/i.test(titleAndTags) ||
-    (/\b(ethir neechal|neruppu|poradu|vetri)\b/i.test(title) && !isKuthu);
-
-  // 8. Rap Check
-  const isRap =
-    songType === "rap" ||
-    tags.includes("rap") ||
-    /\b(rap|rapper|cypher|flow|bars|mc valluvar|asal kolaar|dopeadelicz)\b/i.test(combined) ||
-    /\b(arivu|yogi b|adk|blaaze|brodha v)\b/i.test(artist);
-
-  // 9. Hip-Hop Check
-  const isHiphop =
-    /\b(hip hop|hiphop|hip-hop|urban hip hop|808 beat)\b/i.test(combined) ||
-    /\b(hiphop tamizha|bohemia|divine|badshah)\b/i.test(artist);
-
-  // 10. Folk Check
-  const isFolk =
-    songType === "folk" ||
-    tags.includes("folk") ||
-    /\b(nattupura|gramiya|village|thavil|nadaswaram|urumi|gramathu paattu)\b/i.test(combined) ||
-    /\b(pushpavanam kuppusamy|paravai muniyamma|velmurugan|chinnaponnu|anthony daasan)\b/i.test(artist);
-
-  // 11. Instrumental Check
-  const isInstrumental =
-    songType === "instrumental" ||
-    category.includes("instrumental") ||
-    tags.includes("instrumental") ||
-    /\b(theme|bgm|instrumental|soundtrack score|flute version|violin version|piano version|karaoke|orchestral)\b/i.test(titleAndTags);
-
-  // 12. Western / Pop / Rock / EDM Check
-  const isWestern =
-    songType === "edm" ||
-    tags.includes("edm") ||
-    tags.includes("rock") ||
-    /\b(rock|western|edm|techno|electronic|house|club mix|dj remix|synth|metal)\b/i.test(titleAndTags) ||
-    (song.language === "English" && !isInstrumental);
-
-  // 13. Fusion Check
-  const isFusion =
-    /\b(fusion|world music|agam|colonial cousins|coke studio)\b/i.test(combined);
-
-  // 14. Sad Melody Check
-  const isSadMelody =
-    songType === "sad" ||
-    tags.includes("sad") ||
-    tags.includes("sad melody") ||
-    /\b(sad melody|sad|heartbreak|pathos|pirivu|sogam|sogham|kanneer|valigal|breakup|alone|crying|pain|emotional|kanave kanave|poove sempoove|kanne kalaimane|amma endru|poongatrile|kaathal thandha vali)\b/i.test(combined);
-
-  // 15. Romantic Check
-  const isRomantic =
-    /\b(romantic|romance|duet|sensual|vaseegara|munbe vaa|ennavale|kurukku siruthavale|mallipoo|anbil avan|kaadhal rojave|hosanna)\b/i.test(combined);
-
-  // 16. Love Check
-  const isLove =
-    /\b(love|kadhal|kadhale|kaadhal|kaathal|premam|anbe|priyasakhi|nenjukulle|nenjukkul|unakkul naane|uyire|nenje)\b/i.test(combined);
-
-  // 17. Melody Check
-  const isMelody =
-    songType === "melody" ||
-    tags.includes("melody") ||
-    /\b(melody|melodies|thendral|poove|isai|flute|acoustic|soft|unplugged|gentle|sweet)\b/i.test(combined);
-
-  // Determine Primary Genre adhering strictly to precedence and Rules 8 & 9:
-  // Rule 8: If original source confirms that it is an independent album song, it must be classified as an Independent Album song, even if it also has melody characteristics.
-  // Rule 9: Do not place Kuthu songs under Melody or Album songs under Melody just because they sound melodic.
-  let primary = "melody";
-  const secondary = [];
-
-  if (isIndependentConfirmed) {
-    primary = "independent_album";
-    if (isMelody) secondary.push("melody");
-    if (isLove || isRomantic) { secondary.push("love"); secondary.push("romantic"); }
-    if (isKuthu) secondary.push("kuthu");
-    if (isFolk) secondary.push("folk");
-    if (isRap) secondary.push("rap");
-    if (isWestern) secondary.push("western");
-  } else if (isDevotional) {
-    primary = "devotional";
-    if (isMelody) secondary.push("melody");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isClassical) {
-    primary = "classical";
-    if (isMelody) secondary.push("melody");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isGaana) {
-    primary = "gaana";
-    secondary.push("folk");
-    if (isKuthu) secondary.push("kuthu");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isMotivational && songType !== "kuthu" && !isKuthu) {
-    primary = "motivational";
-    if (isHiphop) secondary.push("hiphop");
-    if (isRap) secondary.push("rap");
-    if (isMelody) secondary.push("melody");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isFolkDance) {
-    primary = "folk_dance";
-    secondary.push("folk");
-    if (isKuthu) secondary.push("kuthu");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (songType === "kuthu" || (isKuthu && !songType.includes("rap"))) {
-    // Rule 9: Kuthu songs must NEVER have primary melody
-    primary = "kuthu";
-    if (isGaana) secondary.push("gaana");
-    if (isFolk) secondary.push("folk");
-    if (isRap) secondary.push("rap");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isRap) {
-    primary = "rap";
-    secondary.push("hiphop");
-    if (isKuthu) secondary.push("kuthu");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isHiphop) {
-    primary = "hiphop";
-    secondary.push("rap");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isFolk && songType === "folk") {
-    primary = "folk";
-    if (isMelody) secondary.push("melody");
-    if (isLove || isRomantic) { secondary.push("love"); secondary.push("romantic"); }
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isInstrumental) {
-    primary = "instrumental";
-    if (isMelody) secondary.push("melody");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isWestern) {
-    primary = "western";
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isFusion) {
-    primary = "fusion";
-    if (isMelody) secondary.push("melody");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isSadMelody) {
-    primary = "sad_melody";
-    secondary.push("melody");
-    if (isLove || isRomantic) { secondary.push("love"); secondary.push("romantic"); }
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isRomantic) {
-    primary = "romantic";
-    secondary.push("melody");
-    secondary.push("love");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isLove) {
-    primary = "love";
-    secondary.push("melody");
-    secondary.push("romantic");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isFolk) {
-    primary = "folk";
-    if (isMelody) secondary.push("melody");
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isMelody) {
-    primary = "melody";
-    if (isLove || isRomantic) { secondary.push("love"); secondary.push("romantic"); }
-    if (isFilmSoundtrack) secondary.push("film_album");
-  } else if (isFilmSoundtrack) {
-    primary = "film_album";
-  } else {
-    // Insufficient evidence to classify definitively
-    primary = "needs_verification";
-  }
-
-  const primaryDef = GENRE_DEFINITIONS[primary] || GENRE_DEFINITIONS.needs_verification;
-  const badges = [primaryDef.label];
-  secondary.forEach(secKey => {
-    const secDef = GENRE_DEFINITIONS[secKey];
-    if (secDef && !badges.includes(secDef.label)) {
-      badges.push(secDef.label);
-    }
-  });
-
+  const catId = ManualCategoryManager.getCategory(song);
+  const def = ManualCategoryManager.getDefinition(catId);
   return {
-    primary,
-    label: primaryDef.label,
-    secondary,
-    badges
+    primary: def.id,
+    label: def.label,
+    folder: sanitizeFolderName(def.folder || "Uncategorized"),
+    secondary: [],
+    badges: [def.label],
+    isManual: catId !== "uncategorized"
   };
 }
 
-// Matches favourite songs to user-selected genre respecting Rules 8, 9, 11 and 12
+// Strictly matches ONLY the user's manually assigned category (never guesses!)
 function songMatchesFavType(song, type) {
   if (!song || !type || type === "all") return true;
-  const analysis = analyzeSongGenre(song);
+  const assigned = ManualCategoryManager.getCategory(song);
+  if (type === "uncategorized" || type === "needs_verification") {
+    return assigned === "uncategorized";
+  }
+  if (type === "sad") return assigned === "sad_melody" || assigned === "sad";
+  return assigned === type;
+}
 
-  if (type === "needs_verification") {
-    return analysis.primary === "needs_verification";
+// Fast, lightweight Manual Category Picker Modal (works cleanly on Android & Desktop)
+function openCategoryPickerModal(song) {
+  if (typeof document === "undefined" || !song) return;
+  const existing = document.getElementById("manualCategoryModal");
+  if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+  const currentCatId = ManualCategoryManager.getCategory(song);
+  const currentDef = ManualCategoryManager.getDefinition(currentCatId);
+  const allCats = ManualCategoryManager.getAllCategories();
+
+  const modal = document.createElement("div");
+  modal.id = "manualCategoryModal";
+  modal.className = "manual-cat-modal";
+  modal.setAttribute("role", "dialog");
+  modal.setAttribute("aria-modal", "true");
+  modal.setAttribute("aria-label", "Assign manual song category");
+
+  modal.innerHTML = `
+    <div class="manual-cat-backdrop"></div>
+    <div class="manual-cat-dialog">
+      <div class="manual-cat-header">
+        <div>
+          <h3 style="margin:0; font-size:1.05rem; color:#fff;">🏷️ Choose Category (Manual)</h3>
+          <p style="margin:4px 0 0; font-size:0.8rem; color:var(--text-muted);">${escapeHTML(song.title || "Song")} • Download folder: <strong id="manualCatFolderPreview" style="color:#c084fc;">Downloads/${escapeHTML(currentDef.folder)}/</strong></p>
+        </div>
+        <button type="button" id="closeManualCatModalBtn" class="btn btn-pill" style="padding:4px 10px;">✕</button>
+      </div>
+      <div class="manual-cat-grid" id="manualCatGrid">
+        ${allCats.map(c => `
+          <button type="button" class="manual-cat-chip ${c.id === currentCatId ? "active" : ""}" data-cat-id="${escapeAttr(c.id)}" data-folder="${escapeAttr(c.folder)}">
+            <span>${escapeHTML(c.label)}</span>
+            ${c.isCustom ? `<span class="manual-cat-del" data-del-id="${escapeAttr(c.id)}" title="Delete custom category">×</span>` : ""}
+          </button>
+        `).join("")}
+      </div>
+      <div class="manual-cat-custom-row">
+        <input type="text" id="newCustomCatInput" class="manual-cat-input" placeholder="Create custom category (e.g. Workout, Night Drive)..." maxlength="40" autocomplete="off" />
+        <button type="button" id="addCustomCatBtn" class="btn btn-primary" style="padding:8px 14px; font-size:0.82rem;">+ Add &amp; Assign</button>
+      </div>
+      <div class="manual-cat-footer">
+        <button type="button" id="pickDownloadsFolderBtn" class="btn btn-pill" style="font-size:0.78rem;">
+          📁 ${DownloadFolderManager.rootDirHandle ? `Folder: ${escapeHTML(DownloadFolderManager.rootDirHandle.name)}` : "Choose Downloads Folder (Desktop)"}
+        </button>
+        <button type="button" id="clearManualCatBtn" class="btn btn-pill" style="font-size:0.78rem;">Clear (Uncategorized)</button>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(modal);
+
+  const closeModal = () => {
+    if (modal.parentNode) modal.parentNode.removeChild(modal);
+  };
+
+  const applyCategory = (catId) => {
+    const appliedId = ManualCategoryManager.setCategory(song, catId);
+    const def = ManualCategoryManager.getDefinition(appliedId);
+    // Update badge in place without heavy full-page re-render!
+    document.querySelectorAll(`.card-category-picker-btn[data-id="${String(song.id).replace(/"/g, '\\"')}"]`).forEach(el => {
+      el.textContent = def.label;
+      el.title = `Manual category: ${def.label} (Downloads/${def.folder}/) — Tap to change`;
+      el.classList.toggle("is-assigned", appliedId !== "uncategorized");
+    });
+    showToast(
+      appliedId === "uncategorized"
+        ? `🏷️ "${song.title}" set to Uncategorized (Downloads/Uncategorized/)`
+        : `✅ "${song.title}" assigned to ${def.label} → Downloads/${def.folder}/`,
+      "success"
+    );
+    closeModal();
+  };
+
+  modal.querySelector(".manual-cat-backdrop").addEventListener("click", closeModal);
+  const closeBtn = document.getElementById("closeManualCatModalBtn");
+  if (closeBtn) closeBtn.addEventListener("click", closeModal);
+
+  const clearBtn = document.getElementById("clearManualCatBtn");
+  if (clearBtn) clearBtn.addEventListener("click", () => applyCategory("uncategorized"));
+
+  const folderBtn = document.getElementById("pickDownloadsFolderBtn");
+  if (folderBtn) {
+    folderBtn.addEventListener("click", async () => {
+      const h = await DownloadFolderManager.pickDownloadsFolder();
+      if (h) folderBtn.textContent = `📁 Folder: ${h.name}`;
+    });
   }
 
-  // Rule 9: Do not place Kuthu songs under Melody or Album songs under Melody just because they sound melodic
-  if (type === "melody") {
-    if (analysis.primary === "kuthu" || analysis.primary === "independent_album" || song.type === "kuthu") {
-      return false;
+  modal.querySelectorAll(".manual-cat-chip").forEach(chip => {
+    chip.addEventListener("click", (e) => {
+      const delBtn = e.target && e.target.closest ? e.target.closest(".manual-cat-del") : null;
+      if (delBtn) {
+        e.stopPropagation();
+        const delId = delBtn.dataset.delId;
+        ManualCategoryManager.deleteCustomCategory(delId);
+        showToast("🗑️ Custom category deleted.", "info");
+        closeModal();
+        openCategoryPickerModal(song);
+        return;
+      }
+      applyCategory(chip.dataset.catId);
+    });
+  });
+
+  const customInput = document.getElementById("newCustomCatInput");
+  const addCustomBtn = document.getElementById("addCustomCatBtn");
+  const submitCustom = () => {
+    const name = customInput ? customInput.value.trim() : "";
+    if (!name) {
+      showToast("⚠️ Enter a category name first.", "warning");
+      return;
     }
-    return (
-      analysis.primary === "melody" ||
-      analysis.primary === "romantic" ||
-      analysis.primary === "love" ||
-      analysis.primary === "sad_melody" ||
-      song.type === "melody" ||
-      (analysis.secondary && analysis.secondary.includes("melody"))
-    );
+    const created = ManualCategoryManager.createCustomCategory(name);
+    if (created) {
+      applyCategory(created.id);
+    }
+  };
+  if (addCustomBtn) addCustomBtn.addEventListener("click", submitCustom);
+  if (customInput) {
+    customInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitCustom();
+      }
+    });
+    setTimeout(() => { try { customInput.focus(); } catch (_) {} }, 20);
   }
-
-  if (type === "kuthu") {
-    return (
-      analysis.primary === "kuthu" ||
-      song.type === "kuthu" ||
-      (analysis.secondary && analysis.secondary.includes("kuthu"))
-    );
-  }
-
-  if (type === "love") {
-    return (
-      analysis.primary === "love" ||
-      analysis.primary === "romantic" ||
-      (analysis.secondary && (analysis.secondary.includes("love") || analysis.secondary.includes("romantic")))
-    );
-  }
-
-  if (type === "romantic") {
-    return (
-      analysis.primary === "romantic" ||
-      analysis.primary === "love" ||
-      (analysis.secondary && (analysis.secondary.includes("romantic") || analysis.secondary.includes("love")))
-    );
-  }
-
-  if (type === "sad_melody" || type === "sad") {
-    return (
-      analysis.primary === "sad_melody" ||
-      song.type === "sad" ||
-      (analysis.secondary && (analysis.secondary.includes("sad_melody") || analysis.secondary.includes("sad")))
-    );
-  }
-
-  if (type === "folk") {
-    return (
-      analysis.primary === "folk" ||
-      analysis.primary === "gaana" ||
-      analysis.primary === "folk_dance" ||
-      song.type === "folk" ||
-      (analysis.secondary && analysis.secondary.includes("folk"))
-    );
-  }
-
-  if (type === "gaana") {
-    return (
-      analysis.primary === "gaana" ||
-      (analysis.secondary && analysis.secondary.includes("gaana"))
-    );
-  }
-
-  if (type === "folk_dance") {
-    return (
-      analysis.primary === "folk_dance" ||
-      (analysis.secondary && analysis.secondary.includes("folk_dance"))
-    );
-  }
-
-  if (type === "rap") {
-    return (
-      analysis.primary === "rap" ||
-      song.type === "rap" ||
-      (analysis.secondary && analysis.secondary.includes("rap"))
-    );
-  }
-
-  if (type === "hiphop") {
-    return (
-      analysis.primary === "hiphop" ||
-      analysis.primary === "rap" ||
-      song.type === "rap" ||
-      (analysis.secondary && (analysis.secondary.includes("hiphop") || analysis.secondary.includes("rap")))
-    );
-  }
-
-  if (type === "classical") {
-    return (
-      analysis.primary === "classical" ||
-      (analysis.secondary && analysis.secondary.includes("classical"))
-    );
-  }
-
-  if (type === "devotional") {
-    return (
-      analysis.primary === "devotional" ||
-      song.type === "devotional" ||
-      (analysis.secondary && analysis.secondary.includes("devotional"))
-    );
-  }
-
-  if (type === "motivational") {
-    return (
-      analysis.primary === "motivational" ||
-      (analysis.secondary && analysis.secondary.includes("motivational"))
-    );
-  }
-
-  if (type === "western") {
-    return (
-      analysis.primary === "western" ||
-      song.type === "edm" ||
-      (analysis.secondary && analysis.secondary.includes("western"))
-    );
-  }
-
-  if (type === "instrumental") {
-    return (
-      analysis.primary === "instrumental" ||
-      song.type === "instrumental" ||
-      (analysis.secondary && analysis.secondary.includes("instrumental"))
-    );
-  }
-
-  if (type === "fusion") {
-    return (
-      analysis.primary === "fusion" ||
-      (analysis.secondary && analysis.secondary.includes("fusion"))
-    );
-  }
-
-  if (type === "independent_album") {
-    return (
-      analysis.primary === "independent_album" ||
-      (analysis.secondary && analysis.secondary.includes("independent_album"))
-    );
-  }
-
-  if (type === "film_album") {
-    const isFilmOST =
-      Boolean(song.album) &&
-      song.album !== "Single" &&
-      song.album !== "Unknown" &&
-      song.album !== "Soundtrack" &&
-      !song.album.toLowerCase().includes("independent") &&
-      !song.album.toLowerCase().includes("spotify");
-    return (
-      analysis.primary === "film_album" ||
-      (analysis.secondary && analysis.secondary.includes("film_album")) ||
-      isFilmOST
-    );
-  }
-
-  return (
-    analysis.primary === type ||
-    (analysis.secondary && analysis.secondary.includes(type))
-  );
 }
 
 
@@ -5058,9 +5039,14 @@ function renderContent() {
             ${syncPillHTML}
           </div>
           ${visibleList.length > 1 ? `
-            <button id="downloadAllResultsBtn" class="download-all-btn" title="Download all ${totalCount} search results">
-              <span>📥</span> Download All (${totalCount})
-            </button>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button id="downloadAllResultsBtn" class="download-all-btn" title="Download all ${totalCount} search results into their manual category folders">
+                <span>📥</span> Download All (${totalCount})
+              </button>
+              <button id="downloadFolderZipResultsBtn" class="btn btn-pill" style="padding:7px 14px; font-size:0.8rem; background:rgba(168,85,247,0.22); border:1px solid rgba(168,85,247,0.5); color:#f3e8ff; cursor:pointer;" title="Download all ${totalCount} songs organized in Melody/, Kuthu/, Uncategorized/ folders inside a ZIP">
+                <span>📦</span> Folder ZIP
+              </button>
+            </div>
           ` : ""}
         </div>
         <div class="songs-grid">
@@ -5089,6 +5075,14 @@ function renderContent() {
       dlAllResultsBtn.addEventListener("click", () => {
         const pool = (AppState.searchResults && AppState.searchResults.length > 0) ? AppState.searchResults : visibleList;
         DownloadManager.downloadAll(pool, headerTitle);
+      });
+    }
+
+    const dlFolderZipBtn = document.getElementById("downloadFolderZipResultsBtn");
+    if (dlFolderZipBtn) {
+      dlFolderZipBtn.addEventListener("click", () => {
+        const pool = (AppState.searchResults && AppState.searchResults.length > 0) ? AppState.searchResults : visibleList;
+        downloadFavouritesAsZip(pool, `Pranesh_Music_Hub_${sanitizeFolderName(AppState.searchQuery || "Songs").replace(/\s+/g, "_")}_Folders.zip`);
       });
     }
 
@@ -6019,14 +6013,14 @@ function createSongCardHTML(song) {
         <h3 class="card-title" title="${escapeAttr(song.title)}">${escapeHTML(song.title)}</h3>
         <p class="card-artist" title="${escapeAttr(song.artist)}">${escapeHTML(song.artist)}${movieBadge}</p>
         ${(() => {
-          const analysis = analyzeSongGenre(song);
-          const secBadge = (analysis.secondary && analysis.secondary.length > 0 && GENRE_DEFINITIONS[analysis.secondary[0]])
-            ? `<span class="card-genre-badge secondary" title="Secondary: ${escapeAttr(GENRE_DEFINITIONS[analysis.secondary[0]].label)}">${escapeHTML(GENRE_DEFINITIONS[analysis.secondary[0]].label)}</span>`
-            : "";
+          const catId = ManualCategoryManager.getCategory(song);
+          const def = ManualCategoryManager.getDefinition(catId);
+          const isAssigned = catId !== "uncategorized";
           return `
             <div class="card-genre-wrap">
-              <span class="card-genre-badge" title="Primary Genre: ${escapeAttr(analysis.label)}">${escapeHTML(analysis.label)}</span>
-              ${secBadge}
+              <button type="button" class="card-genre-badge card-category-picker-btn ${isAssigned ? 'is-assigned' : ''}" data-id="${escapeAttr(song.id)}" title="Manual category: ${escapeAttr(def.label)} (Downloads/${escapeAttr(def.folder)}/) — Tap to change" aria-label="Change category for ${escapeAttr(song.title)}">
+                ${escapeHTML(def.label)}
+              </button>
             </div>
           `;
         })()}
@@ -6108,6 +6102,15 @@ function attachCardListeners(pool = []) {
           }
         }
       }
+    });
+  });
+
+  // Manual Category Picker triggers (100% manual — never auto-assigned)
+  document.querySelectorAll(".card-category-picker-btn").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const song = getSongById(btn.dataset.id);
+      if (song) openCategoryPickerModal(song);
     });
   });
 
@@ -7648,15 +7651,44 @@ const DownloadManager = {
       }
 
       if (arrayBuf && arrayBuf.byteLength > 0) {
+        // Resolve manual category folder (100% user-assigned — NEVER auto-guessed!)
+        const targetFolder = ManualCategoryManager.getFolderName(song);
         // Wrap arrayBuffer into explicit application/octet-stream blob
-        // This forces Android OS Download Manager to stream and save to /storage/emulated/0/Download directly
         const octetBlob = new Blob([arrayBuf], { type: "application/octet-stream" });
-        localBlobUrl = (typeof window !== "undefined" && window.URL && typeof window.URL.createObjectURL === "function")
-          ? window.URL.createObjectURL(octetBlob)
-          : `blob:mock_${Date.now()}`;
-        this.triggerBlobDownload(octetBlob, `${safeFilename}.m4a`, localBlobUrl);
-        this.lastPreparedDownload = { blob: octetBlob, blobUrl: localBlobUrl, filename: `${safeFilename}.m4a`, title: cleanTitle };
-        downloadedSuccessfully = true;
+
+        // If user connected a Downloads folder (File System Access API on Desktop Chrome/Edge),
+        // automatically create Downloads/<Category>/ and write without overwriting existing files!
+        let folderSaveResult = { savedDirectly: false };
+        if (DownloadFolderManager.rootDirHandle) {
+          folderSaveResult = await DownloadFolderManager.saveBlobToCategoryFolder(octetBlob, `${safeFilename}.m4a`, song);
+        }
+
+        if (folderSaveResult.savedDirectly) {
+          this.lastPreparedDownload = {
+            blob: octetBlob,
+            blobUrl: null,
+            filename: folderSaveResult.finalFilename,
+            folderName: folderSaveResult.folderName,
+            fullPath: folderSaveResult.fullPath,
+            title: cleanTitle
+          };
+          downloadedSuccessfully = true;
+          showToast(`✅ Saved "${cleanTitle}" → ${folderSaveResult.fullPath}`, "success");
+        } else {
+          localBlobUrl = (typeof window !== "undefined" && window.URL && typeof window.URL.createObjectURL === "function")
+            ? window.URL.createObjectURL(octetBlob)
+            : `blob:mock_${Date.now()}`;
+          this.triggerBlobDownload(octetBlob, `${safeFilename}.m4a`, localBlobUrl);
+          this.lastPreparedDownload = {
+            blob: octetBlob,
+            blobUrl: localBlobUrl,
+            filename: `${safeFilename}.m4a`,
+            folderName: targetFolder,
+            fullPath: `Downloads/${targetFolder}/${safeFilename}.m4a`,
+            title: cleanTitle
+          };
+          downloadedSuccessfully = true;
+        }
       } else {
         // Stream binary was not accessible via direct fetch (e.g. CORS or offline).
         // DO NOT pretend it was saved to disk!
@@ -7684,19 +7716,25 @@ const DownloadManager = {
       if (downloadedSuccessfully) {
         markSongDownloaded(song);
         this.downloadsCountInSession = (this.downloadsCountInSession || 0) + 1;
-        if (isBatch && batchIndex === batchTotal) {
-          showToast(`🎉 All ${batchTotal} songs downloaded successfully! Saved to Android Downloads folder.`, "success");
+        const folderInfo = (this.lastPreparedDownload && this.lastPreparedDownload.folderName)
+          ? this.lastPreparedDownload.folderName
+          : ManualCategoryManager.getFolderName(song);
+        const alreadySavedDirectly = this.lastPreparedDownload && this.lastPreparedDownload.fullPath && DownloadFolderManager.rootDirHandle && !localBlobUrl;
+        if (alreadySavedDirectly) {
+          // Already toasted exact saved path!
+        } else if (isBatch && batchIndex === batchTotal) {
+          showToast(`🎉 All ${batchTotal} songs downloaded! Target folder: Downloads/${folderInfo}/ (or use Folder ZIP for auto subfolders on Android).`, "success");
         } else if (!isBatch) {
           const isSecondOrLater = this.downloadsCountInSession > 1;
           const promptMsg = isSecondOrLater
-            ? `📥 "${cleanTitle}" ready! Tap "Save File" to store in Files:`
-            : `✅ "${cleanTitle}" saved! (Tap to save again if needed):`;
+            ? `📥 "${cleanTitle}" ready! Category folder: Downloads/${folderInfo}/`
+            : `✅ "${cleanTitle}" downloaded! Category folder: Downloads/${folderInfo}/`;
           showToastWithAction(
             promptMsg,
             "success",
             "💾 Save File",
             () => {
-              showToast(`✅ "${cleanTitle}" saving to Android Downloads folder!`, "success");
+              showToast(`✅ "${cleanTitle}" → Downloads/${folderInfo}/`, "success");
             },
             localBlobUrl,
             `${safeFilename}.m4a`
@@ -8059,7 +8097,7 @@ const ZipArchiveBuilder = {
       lhView.setUint16(6, 0x0800, true); // UTF-8
       lhView.setUint16(8, 0, true);      // Store mode
       lhView.setUint16(10, dosTime, true);
-      lhView.setUint12 = lhView.setUint16(12, dosDate, true);
+      lhView.setUint16(12, dosDate, true);
       lhView.setUint32(14, crc, true);
       lhView.setUint32(18, size, true);
       lhView.setUint32(22, size, true);
@@ -8509,6 +8547,7 @@ function initSearchSuggestions() {
 
   let selectedIndex = -1;
 
+  let lastSuggestionsHTML = "";
   const renderSuggestionsForQuery = (rawQ, precomputedDetailed = null) => {
     const q = (rawQ || "").trim();
     selectedIndex = -1;
@@ -8517,7 +8556,7 @@ function initSearchSuggestions() {
     if (q.length < 2) {
       const history = Array.isArray(AppState.searchHistory) ? AppState.searchHistory.slice(0, 6) : [];
       if (q.length === 0 && history.length > 0) {
-        box.innerHTML = `
+        const histHTML = `
           <div class="suggestion-section-label">
             <span>Recent Searches</span>
             <button type="button" class="suggestion-history-clear" id="clearSearchHistoryBtn">Clear</button>
@@ -8532,33 +8571,41 @@ function initSearchSuggestions() {
             </div>
           `).join("")}
         `;
-        box.style.display = "block";
-        const clearBtn = document.getElementById("clearSearchHistoryBtn");
-        if (clearBtn) {
-          clearBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            AppState.searchHistory = [];
-            safeSetStorage("pranesh_hub_search_history", []);
-            box.style.display = "none";
-            box.innerHTML = "";
+        if (lastSuggestionsHTML !== histHTML) {
+          box.innerHTML = histHTML;
+          lastSuggestionsHTML = histHTML;
+          const clearBtn = document.getElementById("clearSearchHistoryBtn");
+          if (clearBtn) {
+            clearBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              AppState.searchHistory = [];
+              safeSetStorage("pranesh_hub_search_history", []);
+              lastSuggestionsHTML = "";
+              box.style.display = "none";
+              box.innerHTML = "";
+            });
+          }
+          box.querySelectorAll(".suggestion-history-item").forEach(item => {
+            item.addEventListener("click", () => {
+              const hQuery = item.dataset.history;
+              if (!hQuery) return;
+              input.value = hQuery;
+              box.style.display = "none";
+              executeSearch(hQuery);
+              if (typeof window !== "undefined" && typeof window._scrollToSearchResults === "function") {
+                window._scrollToSearchResults();
+              }
+            });
           });
         }
-        box.querySelectorAll(".suggestion-history-item").forEach(item => {
-          item.addEventListener("click", () => {
-            const hQuery = item.dataset.history;
-            if (!hQuery) return;
-            input.value = hQuery;
-            box.style.display = "none";
-            executeSearch(hQuery);
-            if (typeof window !== "undefined" && typeof window._scrollToSearchResults === "function") {
-              window._scrollToSearchResults();
-            }
-          });
-        });
+        box.style.display = "block";
         return;
       }
+      if (lastSuggestionsHTML !== "") {
+        lastSuggestionsHTML = "";
+        box.innerHTML = "";
+      }
       box.style.display = "none";
-      box.innerHTML = "";
       return;
     }
 
@@ -8632,10 +8679,18 @@ function initSearchSuggestions() {
   }
 
   input.addEventListener("focus", () => {
-    if (!input.value || !input.value.trim()) {
-      renderSuggestionsForQuery("");
-    } else if (box.innerHTML.trim()) {
-      box.style.display = "block";
+    // Defer dropdown rendering so the mobile keyboard & cursor appear INSTANTLY (0ms main-thread block!)
+    const showDropdown = () => {
+      if (!input.value || !input.value.trim()) {
+        renderSuggestionsForQuery("");
+      } else if (box.innerHTML.trim()) {
+        box.style.display = "block";
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(showDropdown);
+    } else {
+      setTimeout(showDropdown, 0);
     }
   });
 
@@ -9186,6 +9241,7 @@ async function downloadFavouritesAsZip(songsToDownload, zipFilename = "Pranesh_M
   showToast(`📦 Packaging ${uniqueSongs.length} favourite songs into ZIP archive...`);
 
   const files = [];
+  const usedPaths = new Set();
   const failed = [];
   const quality = AppState.downloadQuality || "48";
 
@@ -9211,13 +9267,23 @@ async function downloadFavouritesAsZip(songsToDownload, zipFilename = "Pranesh_M
       if (!resp.ok) throw new Error(`HTTP error ${resp.status}`);
       const arrayBuf = await resp.arrayBuffer();
 
-      const safeTitle = (song.title || "Song").replace(/[/\\?%*:|"<>]/g, "_").trim();
-      const safeArtist = (song.artist || "Pranesh Hub").replace(/[/\\?%*:|"<>]/g, "_").trim();
+      const safeTitle = (song.title || "Song").replace(/[/\\?%*:|"<>]/g, "").trim().substring(0, 80);
+      const safeArtist = (song.artist || "Pranesh Hub").replace(/[/\\?%*:|"<>]/g, "").trim().substring(0, 60);
       const ext = (targetUrl.includes(".mp3") || !targetUrl.includes(".mp4")) ? "mp3" : "m4a";
-      const filename = `${safeTitle} - ${safeArtist}.${ext}`;
+      // Strictly use the manually assigned category folder (defaults to "Uncategorized")
+      const categoryFolder = ManualCategoryManager.getFolderName(song);
+      let candidateName = `${safeTitle} - ${safeArtist}.${ext}`;
+      let fullZipPath = `${categoryFolder}/${candidateName}`;
+      let dupIdx = 1;
+      while (usedPaths.has(fullZipPath.toLowerCase())) {
+        candidateName = `${safeTitle} - ${safeArtist} (${dupIdx}).${ext}`;
+        fullZipPath = `${categoryFolder}/${candidateName}`;
+        dupIdx++;
+      }
+      usedPaths.add(fullZipPath.toLowerCase());
 
       files.push({
-        name: filename,
+        name: fullZipPath,
         data: new Uint8Array(arrayBuf)
       });
     } catch (err) {
@@ -10036,6 +10102,9 @@ if (typeof window !== "undefined") {
   window.songMatchesFavType = songMatchesFavType;
   window.GENRE_DEFINITIONS = GENRE_DEFINITIONS;
   window.analyzeSongGenre = analyzeSongGenre;
+  window.ManualCategoryManager = ManualCategoryManager;
+  window.DownloadFolderManager = DownloadFolderManager;
+  window.openCategoryPickerModal = openCategoryPickerModal;
   window.isSongDownloaded = isSongDownloaded;
   window.getSongDownloadCount = getSongDownloadCount;
   window.markSongDownloaded = markSongDownloaded;

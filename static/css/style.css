@@ -187,13 +187,15 @@ body {
 .search-input {
   width: 100%;
   padding: 11px 115px 11px 44px;
-  background: rgba(22, 16, 48, 0.75);
+  background: rgba(22, 16, 48, 0.85);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-full);
   color: #fff;
   font-size: 0.95rem;
   outline: none;
-  transition: all 0.25s ease;
+  /* Fast border-only transition avoids mobile GPU repaint stalls on tap/focus */
+  transition: border-color 0.1s ease;
+  touch-action: manipulation;
 }
 
 .search-input:focus {
@@ -5609,4 +5611,155 @@ body {
   .play-circle-btn {
     opacity: 1;
   }
+}
+
+/* ==========================================================================
+   Manual Category Picker Button & Modal (100% Manual — Zero Auto-Guessing)
+   ========================================================================== */
+.card-category-picker-btn {
+  cursor: pointer;
+  border: 1px dashed rgba(192, 132, 252, 0.45);
+  background: rgba(168, 85, 247, 0.12);
+  color: #d8b4fe;
+  font-family: inherit;
+  transition: background 0.15s ease, border-color 0.15s ease;
+  touch-action: manipulation;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-category-picker-btn.is-assigned {
+  border-style: solid;
+  border-color: rgba(168, 85, 247, 0.7);
+  background: rgba(168, 85, 247, 0.26);
+  color: #f5f3ff;
+  font-weight: 600;
+}
+
+.card-category-picker-btn:hover,
+.card-category-picker-btn:focus-visible {
+  background: rgba(168, 85, 247, 0.35);
+  border-color: #c084fc;
+  color: #fff;
+}
+
+.manual-cat-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 10500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.manual-cat-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(6, 4, 18, 0.8);
+}
+
+.manual-cat-dialog {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  max-width: 520px;
+  max-height: 85vh;
+  overflow-y: auto;
+  background: #140f2d;
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  border-radius: 18px;
+  padding: 18px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.manual-cat-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.manual-cat-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.manual-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  min-height: 36px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e2e8f0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.manual-cat-chip:hover {
+  background: rgba(168, 85, 247, 0.25);
+  border-color: rgba(168, 85, 247, 0.55);
+  color: #fff;
+}
+
+.manual-cat-chip.active {
+  background: linear-gradient(135deg, #9333ea 0%, #6366f1 100%);
+  border-color: transparent;
+  color: #fff;
+}
+
+.manual-cat-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.35);
+  color: #fca5a5;
+  font-size: 0.85rem;
+  line-height: 1;
+}
+
+.manual-cat-custom-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.manual-cat-input {
+  flex: 1 1 200px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(168, 85, 247, 0.4);
+  background: rgba(255, 255, 255, 0.06);
+  color: #fff;
+  font-size: 16px;
+  outline: none;
+}
+
+.manual-cat-input:focus {
+  border-color: #c084fc;
+}
+
+.manual-cat-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
