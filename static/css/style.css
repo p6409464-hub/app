@@ -112,9 +112,9 @@ body {
   position: sticky;
   top: 0;
   z-index: 1100;
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  background: rgba(10, 8, 24, 0.85);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  background: rgba(10, 8, 24, 0.92);
   border-bottom: 1px solid var(--border-subtle);
   padding: 14px 24px;
   display: flex;
@@ -450,8 +450,8 @@ body {
   padding: 24px 30px;
   box-shadow: 0 16px 45px rgba(0, 0, 0, 0.65), 0 0 25px rgba(168, 85, 247, 0.2);
   overflow: hidden;
-  backdrop-filter: blur(25px);
-  -webkit-backdrop-filter: blur(25px);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   transition: all 0.28s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -1749,6 +1749,18 @@ body {
   border-color: rgba(56, 189, 248, 0.75) !important;
 }
 
+.download-btn.card-delete-download-btn {
+  padding: 5px 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  color: #fca5a5;
+}
+.download-btn.card-delete-download-btn:hover {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: #ef4444;
+  color: #fff;
+}
+
 .download-btn.download-again-btn {
   background: rgba(168, 85, 247, 0.16);
   border: 1px solid rgba(168, 85, 247, 0.45);
@@ -1849,8 +1861,8 @@ body {
   height: var(--player-height);
   background: var(--gradient-player);
   border-top: 1px solid var(--border-glow);
-  backdrop-filter: blur(25px);
-  -webkit-backdrop-filter: blur(25px);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   z-index: 1000;
   display: flex;
   align-items: center;
@@ -6030,5 +6042,47 @@ body {
   .favourites-section .section-header button,
   .favourites-section .section-header select {
     max-width: 100%;
+  }
+  .search-input {
+    padding-right: 122px !important;
+  }
+}
+
+/* ==========================================================================
+   HIGH-SPEED PERFORMANCE FAST PATH (Mobile, Android & Touch GPUs)
+   Disables expensive multi-layer backdrop-filter blurs that cause lag/jank,
+   and skips painting off-screen song cards with content-visibility: auto.
+   ========================================================================== */
+.song-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 280px;
+}
+
+@media (pointer: coarse), (max-width: 900px) {
+  .navbar,
+  .featured-player-card,
+  .player-bar,
+  .song-card,
+  .eq-dialog,
+  .manual-cat-dialog,
+  .playlist-drawer,
+  .import-center-dialog,
+  .search-suggestions-box,
+  .manual-cat-backdrop,
+  .import-center-backdrop {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .navbar {
+    background: rgba(10, 8, 24, 0.97) !important;
+  }
+  .featured-player-card {
+    background: rgba(18, 12, 42, 0.98) !important;
+  }
+  .player-bar {
+    background: rgba(13, 9, 32, 0.98) !important;
+  }
+  .featured-soundwave-bars.playing .sw-bar {
+    will-change: transform;
   }
 }

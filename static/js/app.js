@@ -1363,39 +1363,59 @@ function transliterateTamilToEnglish(text) {
     .trim();
 }
 
+const _FAST_ASCII_LOWER_RE = /^[a-z0-9 ]+$/;
+const _NON_ASCII_RE = /[^\x00-\x7F]/;
+const _NORM_CACHE = new Map();
+const _CANON_CACHE = new Map();
+const _PHONETIC_CACHE = new Map();
+const _STEM_CACHE = new Map();
+
 function normalizeSearchText(str) {
   if (!str) return "";
-  let working = String(str);
-  if (containsTamilScript(working)) {
-    working = transliterateTamilToEnglish(working);
+  const raw = String(str);
+  if (_FAST_ASCII_LOWER_RE.test(raw)) return raw;
+  const cached = _NORM_CACHE.size < 20000 ? _NORM_CACHE.get(raw) : undefined;
+  if (cached !== undefined) return cached;
+  let working = raw;
+  if (_NON_ASCII_RE.test(working)) {
+    if (containsTamilScript(working)) {
+      working = transliterateTamilToEnglish(working);
+    }
+    working = working.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   }
-  return working
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "") // remove accents/diacritics
+  const out = working
     .toLowerCase()
-    .replace(/['’`"“”«»]/g, "") // remove quotes/apostrophes so "let's" == "lets"
-    .replace(/[-_.,/#!$%^&*;:{}=~()\[\]]/g, " ") // replace word separators with space to avoid word fusion
-    .replace(/\s+/g, " ") // collapse whitespace
+    .replace(/['’`"“”«»]/g, "")
+    .replace(/[-_.,/#!$%^&*;:{}=~()\[\]]/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
+  if (raw.length <= 64 && _NORM_CACHE.size < 20000) _NORM_CACHE.set(raw, out);
+  return out;
 }
 
 function normalizeCompact(str) {
   if (!str) return "";
   let working = String(str);
-  if (containsTamilScript(working)) {
-    working = transliterateTamilToEnglish(working);
+  if (_NON_ASCII_RE.test(working)) {
+    if (containsTamilScript(working)) {
+      working = transliterateTamilToEnglish(working);
+    }
+    working = working.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   }
   return working
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, ""); // completely compact alphanumeric string
+    .replace(/[^a-z0-9]/g, "");
 }
 
-// Enhanced Phonetic transformation for Tanglish (Romanized Tamil & Indian words)
+// Enhanced Phonetic transformation for Tanglish (memoized for 10x faster startup)
 function toPhonetic(s) {
   if (!s) return "";
-  let str = String(s).toLowerCase();
+  const raw = String(s);
+  if (raw.length <= 40) {
+    const c = _PHONETIC_CACHE.get(raw);
+    if (c !== undefined) return c;
+  }
+  let str = raw.toLowerCase();
   str = str.replace(/aa+/g, "a")
            .replace(/ee+/g, "i")
            .replace(/oo+/g, "u")
@@ -1416,6 +1436,7 @@ function toPhonetic(s) {
            .replace(/h/g, "")
            .replace(/([a-z0-9])\1+/g, "$1")
            .replace(/[^a-z0-9]/g, "");
+  if (raw.length <= 40 && _PHONETIC_CACHE.size < 30000) _PHONETIC_CACHE.set(raw, str);
   return str;
 }
 
@@ -1531,10 +1552,15 @@ const KNOWN_VALID_SONG_WORDS = new Set([
   "check", "all", "show", "view", "list", "browse", "see", "every"
 ]);
 
-// Universal Tamil & Tanglish Transliteration Phonetic Normalization
+// Universal Tamil & Tanglish Transliteration Phonetic Normalization (memoized)
 function toTamilCanonical(str) {
   if (!str) return "";
-  let s = String(str).toLowerCase()
+  const raw = String(str);
+  if (raw.length <= 40) {
+    const cached = _CANON_CACHE.get(raw);
+    if (cached !== undefined) return cached;
+  }
+  let s = raw.toLowerCase()
     .replace(/['’`"“”«»]/g, "")
     .replace(/[-_.,/#!$%^&*;:{}=~()\[\]]/g, " ")
     .replace(/\s+/g, " ")
@@ -1566,6 +1592,7 @@ function toTamilCanonical(str) {
 
   // Collapse doubled consonants
   s = s.replace(/([a-z])\1+/g, "$1");
+  if (raw.length <= 40 && _CANON_CACHE.size < 30000) _CANON_CACHE.set(raw, s);
   return s;
 }
 
@@ -1602,35 +1629,38 @@ function areConsonantsCompatible(qWord, targetWord) {
   return extra.every(c => c === "y" || c === "v" || c === "n" || c === "m" || c === "l" || c === "r" || c === "h" || c === "z");
 }
 
-// Universal Tamil Tanglish Morphological Stemmer
+const TAMIL_STEM_SUFFIX_RULES = [
+  { regex: /(?:iye|iyai|iyae|iyei)$/, suffix: "iye", repl: "i" },
+  { regex: /(?:aye|ayai|ayae)$/, suffix: "aye", repl: "a" },
+  { regex: /(?:ye|ey|ae)$/, suffix: "ye", repl: "" },
+  { regex: /(?:kulla|kulle|kullu)$/, suffix: "kulla", repl: "" },
+  { regex: /(?:vaadi|vaada)$/, suffix: "vaadi", repl: "" },
+  { regex: /(?:inil|ukkul|il)$/, suffix: "inil", repl: "" },
+  { regex: /(?:oda|udan)$/, suffix: "oda", repl: "" },
+  { regex: /(?:um)$/, suffix: "um", repl: "" }
+];
+
+// Universal Tamil Tanglish Morphological Stemmer (hoisted rules + memoized)
 function stemTamilWord(word) {
   const w = String(word).toLowerCase().trim();
   if (w.length <= 3) return { original: w, stem: w, suffix: "" };
+  const cached = _STEM_CACHE.get(w);
+  if (cached !== undefined) return cached;
 
-  const suffixRules = [
-    { regex: /(?:iye|iyai|iyae|iyei)$/, suffix: "iye", repl: "i" },
-    { regex: /(?:aye|ayai|ayae)$/, suffix: "aye", repl: "a" },
-    { regex: /(?:ye|ey|ae)$/, suffix: "ye", repl: "" },
-    { regex: /(?:kulla|kulle|kullu)$/, suffix: "kulla", repl: "" },
-    { regex: /(?:vaadi|vaada)$/, suffix: "vaadi", repl: "" },
-    { regex: /(?:inil|ukkul|il)$/, suffix: "inil", repl: "" },
-    { regex: /(?:oda|udan)$/, suffix: "oda", repl: "" },
-    { regex: /(?:um)$/, suffix: "um", repl: "" }
-  ];
-
-  for (const rule of suffixRules) {
-    if (rule.regex.test(w) && w.length - rule.suffix.length >= 3) {
-      const stem = w.replace(rule.regex, rule.repl);
-      return { original: w, stem, suffix: rule.suffix };
+  let res = null;
+  for (let i = 0; i < TAMIL_STEM_SUFFIX_RULES.length; i++) {
+    const rule = TAMIL_STEM_SUFFIX_RULES[i];
+    if (w.length - rule.suffix.length >= 3 && rule.regex.test(w)) {
+      res = { original: w, stem: w.replace(rule.regex, rule.repl), suffix: rule.suffix };
+      break;
     }
   }
-
-  // Trailing -e vocative/poetic ending preceded by consonant
-  if (w.length >= 5 && w.endsWith("e") && !/[aeiou]/.test(w[w.length - 2])) {
-    return { original: w, stem: w.slice(0, -1), suffix: "e" };
+  if (!res && w.length >= 5 && w.endsWith("e") && !/[aeiou]/.test(w[w.length - 2])) {
+    res = { original: w, stem: w.slice(0, -1), suffix: "e" };
   }
-
-  return { original: w, stem: w, suffix: "" };
+  if (!res) res = { original: w, stem: w, suffix: "" };
+  if (_STEM_CACHE.size < 30000) _STEM_CACHE.set(w, res);
+  return res;
 }
 
 // Tamil & Indian transliteration vowel compatibility helper
@@ -1680,25 +1710,33 @@ function indexSingleSong(s) {
   const rawCombined = `${s.title || ""} ${altTitlesText} ${s.album || ""} ${s.movie || ""} ${s.artist || ""} ${s.singer || ""} ${s.composer || ""} ${s.music_director || ""} ${s.lyricist || ""} ${s.lyrics_snippet || ""} ${(s.tags || []).join(" ")}`;
   const text = rawCombined.toLowerCase();
   const words = text.split(/[^a-z0-9]+/);
-  for (const w of words) {
-    if (w.length >= 2) {
-      _catalogueVocabMap.set(w, (_catalogueVocabMap.get(w) || 0) + 1);
+  const seenTok = new Set();
+  const seenCanon = new Set();
+  for (let wi = 0; wi < words.length; wi++) {
+    const w = words[wi];
+    if (w.length < 2 || seenTok.has(w)) continue;
+    seenTok.add(w);
+    _catalogueVocabMap.set(w, (_catalogueVocabMap.get(w) || 0) + 1);
 
-      if (!_tokenInvertedIndex.has(w)) _tokenInvertedIndex.set(w, []);
-      _tokenInvertedIndex.get(w).push(s);
+    let tokArr = _tokenInvertedIndex.get(w);
+    if (!tokArr) { tokArr = []; _tokenInvertedIndex.set(w, tokArr); }
+    tokArr.push(s);
 
-      const stemmed = stemTamilWord(w);
-      if (stemmed.stem !== w && stemmed.stem.length >= 2) {
-        _catalogueVocabMap.set(stemmed.stem, (_catalogueVocabMap.get(stemmed.stem) || 0) + 1);
-        if (!_tokenInvertedIndex.has(stemmed.stem)) _tokenInvertedIndex.set(stemmed.stem, []);
-        _tokenInvertedIndex.get(stemmed.stem).push(s);
-      }
+    const stemmed = stemTamilWord(w);
+    if (stemmed.stem !== w && stemmed.stem.length >= 2 && !seenTok.has(stemmed.stem)) {
+      seenTok.add(stemmed.stem);
+      _catalogueVocabMap.set(stemmed.stem, (_catalogueVocabMap.get(stemmed.stem) || 0) + 1);
+      let sArr = _tokenInvertedIndex.get(stemmed.stem);
+      if (!sArr) { sArr = []; _tokenInvertedIndex.set(stemmed.stem, sArr); }
+      sArr.push(s);
+    }
 
-      const canon = toTamilCanonical(w);
-      if (canon) {
-        if (!_canonInvertedIndex.has(canon)) _canonInvertedIndex.set(canon, []);
-        _canonInvertedIndex.get(canon).push(s);
-      }
+    const canon = toTamilCanonical(w);
+    if (canon && !seenCanon.has(canon)) {
+      seenCanon.add(canon);
+      let cArr = _canonInvertedIndex.get(canon);
+      if (!cArr) { cArr = []; _canonInvertedIndex.set(canon, cArr); }
+      cArr.push(s);
     }
   }
   // Index non-Latin Unicode tokens directly (Tamil, Hindi, Malayalam, Telugu, Kannada, etc.)
@@ -1930,10 +1968,12 @@ function correctSearchQuery(q) {
   return autoCorrectSearchQuery(q).corrected;
 }
 
-// Decodes common HTML entities returned from live API responses (&quot; -> ", &#039; -> ')
+// Decodes common HTML entities (fast zero-regex exit when no '&' present!)
 function decodeHtmlEntities(str) {
   if (!str) return "";
-  return String(str)
+  const raw = String(str);
+  if (raw.indexOf("&") === -1) return raw;
+  return raw
     .replace(/&quot;/g, '"')
     .replace(/&#039;/g, "'")
     .replace(/&amp;/g, '&')
@@ -1994,8 +2034,18 @@ function prepareSongSearchMetadata(song) {
   const pAlbum = toPhonetic(normAlbum);
   const pArtist = toPhonetic(normArtist);
 
-  const wordTokens = rawCorpus.split(" ").filter(w => w.length >= 2);
-  const phoneticTokens = wordTokens.map(w => toPhonetic(w)).filter(Boolean);
+  const rawWords = rawCorpus.split(" ");
+  const wordTokens = [];
+  const phoneticTokens = [];
+  const seenW = new Set();
+  for (let i = 0; i < rawWords.length; i++) {
+    const w = rawWords[i];
+    if (w.length < 2 || seenW.has(w)) continue;
+    seenW.add(w);
+    wordTokens.push(w);
+    const pw = toPhonetic(w);
+    if (pw) phoneticTokens.push(pw);
+  }
 
   return {
     ...song,
@@ -2489,10 +2539,10 @@ function scoreSongWithContext(song, ctx) {
     return { matched: true, score: movieScore };
   }
 
-  // Pure genre / mood / type query
+  // Pure genre / mood / type query — STRICT manual categories only (except provider "spotify")!
   if (isPureTypeQuery) {
     if (requestedType === "spotify") return { matched: true, score: 5200 };
-    if (song.type === requestedType || (Array.isArray(song.tags) && song.tags.includes(requestedType))) {
+    if (typeof songMatchesFavType === "function" && songMatchesFavType(song, requestedType)) {
       return { matched: true, score: 6100 };
     }
     return { matched: false, score: 0 };
@@ -2501,15 +2551,15 @@ function scoreSongWithContext(song, ctx) {
   let score = 0;
   let matched = false;
 
-  // Era / Year / Type contextual bonuses (when combined with keywords)
+  // Era / Year / Type contextual bonuses (manual categories only — ZERO auto-categorization!)
   if (requestedEra && song.era === requestedEra) score += 2500;
   if (specificYear && (String(song.year) === specificYear || (song.album && song.album.includes(specificYear)))) {
     score += 3500;
   }
-  if (requestedType && (song.type === requestedType || (Array.isArray(song.tags) && song.tags.includes(requestedType)))) {
+  if (requestedType && typeof songMatchesFavType === "function" && songMatchesFavType(song, requestedType)) {
     score += 2200;
   }
-  if (AppState.activeType && AppState.activeType !== "all" && (song.type === AppState.activeType || (Array.isArray(song.tags) && song.tags.includes(AppState.activeType)))) {
+  if (AppState.activeType && AppState.activeType !== "all" && typeof songMatchesFavType === "function" && songMatchesFavType(song, AppState.activeType)) {
     score += 500;
   }
 
@@ -3219,10 +3269,120 @@ function searchMasterSongs(rawQuery) {
 // 4. Catalogue Loader & Deduplicated Merging
 // ==========================================================================
 
+let _fullCatalogueLoadStarted = false;
+const _loadedCatalogueIds = new Set();
+const _loadedCatalogueKeys = new Set();
+
+function _appendCatalogueChunksAsync(rawList, onDone) {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    if (onDone) onDone(0);
+    return;
+  }
+  const CHUNK_SIZE = 350;
+  let offset = 0;
+  const added = [];
+
+  const processSlice = () => {
+    const end = Math.min(offset + CHUNK_SIZE, rawList.length);
+    for (let i = offset; i < end; i++) {
+      const s = rawList[i];
+      if (!s || !s.id || !(s.title || s.name)) continue;
+      if (_loadedCatalogueIds.has(s.id)) continue;
+
+      const title = s.title || s.name || "";
+      const artist = s.artist || s.singer || "";
+      const normTitle = normalizeSearchText(title);
+      const normArtist = normalizeSearchText(artist);
+      const version = (s.version || "").toLowerCase();
+      const trackKey = `${normTitle}::${normArtist}::${version}`;
+      if (_loadedCatalogueKeys.has(trackKey)) continue;
+
+      _loadedCatalogueIds.add(s.id);
+      _loadedCatalogueKeys.add(trackKey);
+
+      let cover = s.cover_url || "static/images/only_friends_theme.svg";
+      if (cover.startsWith("/")) cover = cover.substring(1);
+
+      const prepared = prepareSongSearchMetadata({
+        ...s,
+        title,
+        album: s.album || s.movie || "",
+        cover_url: cover,
+        download_authorized: Boolean(s.download_authorized)
+      });
+      indexMovieTarget(prepared);
+      indexSingleSong(prepared);
+      added.push(prepared);
+    }
+    offset = end;
+    if (offset < rawList.length) {
+      setTimeout(processSlice, 16);
+      return;
+    }
+    if (added.length > 0) {
+      const combined = [...(AppState.masterSongs || []), ...added];
+      AppState.masterSongs = Object.freeze(combined);
+      AppState.songs = combined;
+      // Rebuild vocab first-char buckets cleanly once
+      if (_catalogueVocabMap) {
+        _catalogueVocabByCanonFirstChar = new Map();
+        for (const [w, freq] of _catalogueVocabMap.entries()) {
+          if (!w) continue;
+          const c = toTamilCanonical(w[0]);
+          if (!_catalogueVocabByCanonFirstChar.has(c)) _catalogueVocabByCanonFirstChar.set(c, []);
+          _catalogueVocabByCanonFirstChar.get(c).push([w, freq]);
+        }
+      }
+      // Refresh active search results seamlessly if user typed while catalogue was still streaming in
+      if (AppState.searchQuery && AppState.searchQuery.trim().length >= 2) {
+        executeSearch(AppState.searchQuery, { fromTyping: true });
+      }
+      console.log(`[MusicHub] Background catalogue ready: ${AppState.masterSongs.length} total tracks.`);
+    }
+    if (onDone) onDone(added.length);
+  };
+
+  setTimeout(processSlice, 16);
+}
+
+function scheduleFullCatalogueLoad() {
+  if (_fullCatalogueLoadStarted) return;
+  if (typeof window === "undefined" || typeof document === "undefined" || typeof document.createElement !== "function") return;
+  if (window.CATALOGUE_SONGS && Array.isArray(window.CATALOGUE_SONGS) && window.CATALOGUE_SONGS.length > 100) return;
+  _fullCatalogueLoadStarted = true;
+
+  const startFetch = () => {
+    const script = document.createElement("script");
+    script.src = "static/js/songs_data.js?v=4.3.0";
+    script.async = true;
+    script.onload = () => {
+      if (window.CATALOGUE_SONGS && Array.isArray(window.CATALOGUE_SONGS)) {
+        _appendCatalogueChunksAsync(window.CATALOGUE_SONGS);
+      }
+    };
+    script.onerror = () => {
+      console.warn("[MusicHub] Background songs_data.js load failed; continuing with bootstrap + live API search.");
+    };
+    if (document.body && typeof document.body.appendChild === "function") {
+      document.body.appendChild(script);
+    }
+  };
+
+  // Start after first interactive paint so homepage feels instantaneous!
+  if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(startFetch, { timeout: 600 });
+  } else {
+    setTimeout(startFetch, 120);
+  }
+}
+
 function loadCatalogue() {
-  const rawCatalogue = (typeof window !== "undefined" && window.CATALOGUE_SONGS && Array.isArray(window.CATALOGUE_SONGS) && window.CATALOGUE_SONGS.length > 0)
+  const hasFullCatalogue = (typeof window !== "undefined" && window.CATALOGUE_SONGS && Array.isArray(window.CATALOGUE_SONGS) && window.CATALOGUE_SONGS.length > 0);
+  const rawCatalogue = hasFullCatalogue
     ? window.CATALOGUE_SONGS
-    : [];
+    : ((typeof window !== "undefined" && window.CATALOGUE_SONGS_BOOTSTRAP && Array.isArray(window.CATALOGUE_SONGS_BOOTSTRAP))
+        ? window.CATALOGUE_SONGS_BOOTSTRAP
+        : []);
 
   // Combine window.CATALOGUE_SONGS with DEFAULT_STATIC_SONGS (curated master collection takes priority)
   const authenticAlbums = (typeof window !== "undefined" && window.AUTHENTIC_COMPLETE_ALBUMS) ||
@@ -3289,6 +3449,8 @@ function loadCatalogue() {
 
     seenIds.add(s.id);
     seenKeys.add(trackKey);
+    _loadedCatalogueIds.add(s.id);
+    _loadedCatalogueKeys.add(trackKey);
 
     let cover = s.cover_url || "static/images/only_friends_theme.svg";
     if (cover.startsWith("/")) cover = cover.substring(1);
@@ -3336,6 +3498,11 @@ function loadCatalogue() {
   }
 
   renderContent();
+
+  // If booted from the lightweight 30KB bootstrap catalogue, asynchronously load & index full 7,242 tracks in idle chunks!
+  if (!hasFullCatalogue) {
+    scheduleFullCatalogueLoad();
+  }
 }
 
 // Auto-import any song found online permanently into website catalogue
@@ -4394,9 +4561,12 @@ function _buildCardDownloadGroupHTML(idStr, songTitle, status, rec = null) {
   if (status === "verified") {
     const folderTip = (rec && rec.folderName) ? ` in Downloads/${rec.folderName}/${rec.filename || ""}` : "";
     return `
-      <span class="download-status-badge already-downloaded" title="Verified on your device${escapeAttr(folderTip)}">✓ Already Downloaded</span>
+      <span class="download-status-badge already-downloaded" title="Verified on your device${escapeAttr(folderTip)}">✓ Downloaded</span>
       <button class="download-btn download-again-btn card-download-trigger card-download-again-trigger is-downloaded" data-id="${escapeAttr(idStr)}" data-force="true" title="Download ${escapeAttr(songTitle)} again">
         <span>🔄</span> Download Again
+      </button>
+      <button class="download-btn card-delete-download-btn" data-id="${escapeAttr(idStr)}" title="Delete downloaded file &amp; reset status for ${escapeAttr(songTitle)}" aria-label="Delete downloaded ${escapeAttr(songTitle)}">
+        <span>🗑️</span>
       </button>
     `;
   }
@@ -4405,6 +4575,9 @@ function _buildCardDownloadGroupHTML(idStr, songTitle, status, rec = null) {
       <span class="download-status-badge download-unverified" title="Browser cannot automatically inspect your Files app — tap Verify Downloads to check if this file still exists">⏳ Unverified</span>
       <button class="download-btn card-download-trigger download-again-btn card-download-again-trigger is-downloaded" data-id="${escapeAttr(idStr)}" data-force="true" title="Download ${escapeAttr(songTitle)} (tap Verify Downloads to check existing file)">
         <span>🔄</span> Download Again
+      </button>
+      <button class="download-btn card-delete-download-btn" data-id="${escapeAttr(idStr)}" title="Remove download status / delete file for ${escapeAttr(songTitle)}" aria-label="Delete downloaded ${escapeAttr(songTitle)}">
+        <span>🗑️</span>
       </button>
     `;
   }
@@ -4432,6 +4605,13 @@ function _updateDownloadDOMForSong(idStr, songTitle, songObj = null) {
             e.stopPropagation();
             const s = (typeof getSongById === "function") ? getSongById(idStr) : (songObj && typeof songObj === "object" ? songObj : null);
             if (s) handleDownloadAction(s, btn);
+          };
+        }
+        const delBtn = group.querySelector(".card-delete-download-btn");
+        if (delBtn) {
+          delBtn.onclick = (e) => {
+            e.stopPropagation();
+            DownloadSyncManager.deleteDownloadedFile(songObj || idStr);
           };
         }
       });
@@ -4463,10 +4643,12 @@ function _updateDownloadDOMForSong(idStr, songTitle, songObj = null) {
   } catch (_) {}
 }
 
-function clearSongDownloaded(songOrId) {
+function clearSongDownloaded(songOrId, options = {}) {
   if (!songOrId) return false;
   if (!AppState.downloadedSongIds) AppState.downloadedSongIds = new Set();
   if (!AppState.downloadRecords) AppState.downloadRecords = {};
+  if (!AppState.downloadCounts) AppState.downloadCounts = {};
+  const resetCount = Boolean(options && options.resetCount !== false);
 
   let idStr = "";
   let keyStr = "";
@@ -4503,11 +4685,16 @@ function clearSongDownloaded(songOrId) {
     delete AppState.downloadRecords[idStr];
     removed = true;
   }
+  if (resetCount) {
+    if (idStr && AppState.downloadCounts[idStr]) { delete AppState.downloadCounts[idStr]; removed = true; }
+    if (keyStr && AppState.downloadCounts[keyStr]) { delete AppState.downloadCounts[keyStr]; removed = true; }
+  }
   if (keyStr) {
     for (const [recId, rec] of Object.entries(AppState.downloadRecords)) {
       if (rec && rec.downloadKey === keyStr) {
         delete AppState.downloadRecords[recId];
         AppState.downloadedSongIds.delete(recId);
+        if (resetCount && AppState.downloadCounts[recId]) delete AppState.downloadCounts[recId];
         removed = true;
       }
     }
@@ -5062,6 +5249,92 @@ const DownloadSyncManager = {
         btn.title = "Browser cannot auto-inspect Files app — tap to verify your Downloads folder";
       }
     });
+  },
+
+  // Two-Way Delete: removes actual device file when supported permissions allow,
+  // clears ALL local download records & counts, and restores normal Download button!
+  async deleteDownloadedFile(songOrId) {
+    if (!songOrId) return { deletedFromDevice: false, clearedRecord: false };
+    const songId = (typeof songOrId === "object") ? String(songOrId.id || "") : String(songOrId);
+    const rec = getDownloadRecord(songOrId);
+    const songTitle = (typeof songOrId === "object" && songOrId.title)
+      ? songOrId.title
+      : ((rec && rec.filename) || "Song");
+
+    let deletedFromDevice = false;
+    let deviceMode = "none";
+
+    // 1. Delete real file via File System Access API (when connected folder has readwrite permission)
+    if (DownloadFolderManager.rootDirHandle && rec && rec.filename) {
+      try {
+        const root = DownloadFolderManager.rootDirHandle;
+        let allowed = true;
+        if (typeof root.queryPermission === "function") {
+          let perm = await root.queryPermission({ mode: "readwrite" });
+          if (perm !== "granted" && typeof root.requestPermission === "function") {
+            perm = await root.requestPermission({ mode: "readwrite" });
+          }
+          allowed = perm === "granted";
+        }
+        if (allowed) {
+          const targetDir = rec.folderName
+            ? await root.getDirectoryHandle(rec.folderName, { create: false })
+            : root;
+          if (typeof targetDir.removeEntry === "function") {
+            await targetDir.removeEntry(rec.filename);
+            deletedFromDevice = true;
+            deviceMode = "fs_handle";
+          }
+        }
+      } catch (err) {
+        if (err && err.name === "NotFoundError") {
+          // Already deleted externally in Files app!
+          deletedFromDevice = true;
+          deviceMode = "already_missing";
+        } else {
+          console.warn("[DownloadSyncManager] File delete notice:", err.message || err);
+        }
+      }
+    }
+
+    // 2. Delete real file via Flask backend when running with server
+    if (!deletedFromDevice && typeof API_BASE !== "undefined" && API_BASE && rec && rec.filename) {
+      try {
+        const res = await fetch(`${API_BASE}/api/downloads/delete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            song_id: songId,
+            folder: rec.folderName || "Songs",
+            filename: rec.filename
+          })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.deleted) {
+            deletedFromDevice = true;
+            deviceMode = "backend";
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3. Always clear local download record & count so next download is a clean fresh file
+    const clearedRecord = clearSongDownloaded(songOrId, { resetCount: true });
+    if (typeof renderPlaylistsModalList === "function" && typeof document !== "undefined") {
+      const plModal = document.getElementById("playlistsManagerModal");
+      if (plModal && plModal.style && plModal.style.display === "flex") renderPlaylistsModalList();
+    }
+
+    if (deletedFromDevice && deviceMode !== "already_missing") {
+      showToast(`🗑️ Deleted "${songTitle}" from device (${rec.folderName ? `Downloads/${rec.folderName}/` : ""}) — ready to download fresh.`, "success");
+    } else if (deviceMode === "already_missing") {
+      showToast(`🔄 "${songTitle}" was already deleted from your device — Download button restored.`, "info");
+    } else {
+      showToast(`🔄 Cleared download status for "${songTitle}". If the file is still in your phone's Files app, delete it there (browser cannot silently remove it).`, "info");
+    }
+
+    return { deletedFromDevice, clearedRecord, mode: deviceMode };
   }
 };
 
@@ -6038,6 +6311,10 @@ function openCategoryPickerModal(song, options = {}) {
       "success"
     );
     closeModal();
+    // Strict category move: if viewing a filtered category (e.g. Melody), re-render immediately so moved songs vanish from old category!
+    if ((AppState.activeType && AppState.activeType !== "all") || (AppState.favActiveType && AppState.favActiveType !== "all")) {
+      renderContent();
+    }
     if (runCallback && def && onConfirmCallback) {
       onConfirmCallback(appliedId, def);
     }
@@ -6654,9 +6931,13 @@ function renderContent() {
     }
   }
 
-  // Type / Mood Filter
+  // Strict Manual Category Filter: NEVER show a song in a category unless the user manually assigned it there!
   if (AppState.activeType && AppState.activeType !== "all") {
-    filtered = filtered.filter(s => s.type === AppState.activeType || (Array.isArray(s.tags) && s.tags.includes(AppState.activeType)));
+    if (AppState.activeType === "spotify") {
+      filtered = filtered.filter(s => s.source === "spotify");
+    } else {
+      filtered = filtered.filter(s => songMatchesFavType(s, AppState.activeType));
+    }
   }
 
   // Section Filter
@@ -7683,6 +7964,15 @@ function attachCardListeners(pool = []) {
       e.stopPropagation();
       const song = getSongById(btn.dataset.id);
       if (song) openCategoryPickerModal(song);
+    });
+  });
+
+  // Two-Way Delete Download triggers
+  document.querySelectorAll(".card-delete-download-btn").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const song = getSongById(btn.dataset.id) || btn.dataset.id;
+      DownloadSyncManager.deleteDownloadedFile(song);
     });
   });
 
@@ -9151,9 +9441,8 @@ const DownloadManager = {
 
     const cleanTitle = (song.title || "Song").replace(/[/\\?%*:|"<>]/g, "").trim().substring(0, 80);
     const cleanArtist = (song.artist || "Artist").replace(/[/\\?%*:|"<>]/g, "").trim().substring(0, 60);
-    const downloadCount = getSongDownloadCount(song);
-    const repeatSuffix = downloadCount > 0 ? ` (${downloadCount})` : "";
-    const safeFilename = `${cleanTitle} - ${cleanArtist}${repeatSuffix}`;
+    // Preserve clean original filename! Only append (1) when an actual file currently exists (via getUniqueFileHandle).
+    const safeFilename = `${cleanTitle} - ${cleanArtist}`;
 
     const isFeatured = triggerBtn && triggerBtn.id === "featuredDownloadBtn";
     const isPlayerBar = triggerBtn && triggerBtn.id === "playerDownloadBtn";

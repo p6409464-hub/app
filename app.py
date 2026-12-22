@@ -1206,6 +1206,39 @@ def verify_downloads():
     })
 
 
+@app.route("/api/downloads/delete", methods=["POST"])
+def delete_downloaded_file_api():
+    """
+    Two-way delete: securely deletes an actual downloaded file inside DOWNLOAD_DIR
+    when triggered from the website. Blocks all path traversal attempts.
+    """
+    payload = request.get_json(silent=True) or {}
+    raw_filename = str(payload.get("filename") or "").strip()
+    raw_folder = str(payload.get("folder") or "").strip()
+    if not raw_filename or "\x00" in raw_filename:
+        return jsonify({"ok": False, "deleted": False, "error": "Invalid filename"}), 400
+
+    base_root = os.path.realpath(DOWNLOAD_DIR)
+    safe_folder = sanitize_manual_folder_py(raw_folder or "Songs")
+    safe_filename = os.path.basename(raw_filename.replace("\\", "/"))
+    if not safe_filename or safe_filename in (".", ".."):
+        return jsonify({"ok": False, "deleted": False, "error": "Invalid filename"}), 400
+
+    candidate = os.path.realpath(os.path.join(base_root, safe_folder, safe_filename))
+    try:
+        in_root = os.path.commonpath([base_root, candidate]) == base_root
+    except ValueError:
+        in_root = False
+    if not in_root:
+        return jsonify({"ok": False, "deleted": False, "error": "Forbidden path"}), 403
+
+    deleted = False
+    if os.path.isfile(candidate):
+        os.remove(candidate)
+        deleted = True
+    return jsonify({"ok": True, "deleted": deleted, "filename": safe_filename, "folder": safe_folder})
+
+
 @app.route("/api/source-inspection")
 def inspect_source():
     """
