@@ -6045,6 +6045,18 @@ body {
   .search-input {
     padding-right: 122px !important;
   }
+  /* Prevent top-left version badge colliding with top-right source pill on narrow 2-column mobile cards */
+  .card-source-tag {
+    top: auto;
+    bottom: 8px;
+    right: 8px;
+    font-size: 0.62rem;
+    padding: 2px 6px;
+  }
+  .version-badge {
+    font-size: 0.6rem;
+    padding: 2px 6px;
+  }
 }
 
 /* ==========================================================================

@@ -5417,6 +5417,10 @@ const GENRE_DEFINITIONS = {
   all: { id: "all", label: "✨ All Songs", folder: "All", icon: "✨" },
   melody: { id: "melody", label: "❤️ Melody", folder: "Melody", icon: "❤️" },
   kuthu: { id: "kuthu", label: "🔥 Kuthu", folder: "Kuthu", icon: "🔥" },
+  keyboard: { id: "keyboard", label: "⌨️ Keyboard", folder: "Keyboard", icon: "⌨️" },
+  instrumental: { id: "instrumental", label: "🎹 Instrumental", folder: "Instrumental", icon: "🎹" },
+  film_album: { id: "film_album", label: "🎬 Album", folder: "Album", icon: "🎬" },
+  other: { id: "other", label: "🎵 Other", folder: "Other", icon: "🎵" },
   folk: { id: "folk", label: "🥁 Folk", folder: "Folk", icon: "🥁" },
   folk_dance: { id: "folk_dance", label: "💃 Folk Dance", folder: "Folk Dance", icon: "💃" },
   gaana: { id: "gaana", label: "🪘 Gaana", folder: "Gaana", icon: "🪘" },
@@ -5429,10 +5433,8 @@ const GENRE_DEFINITIONS = {
   devotional: { id: "devotional", label: "🕉️ Devotional", folder: "Devotional", icon: "🕉️" },
   motivational: { id: "motivational", label: "⚡ Motivational", folder: "Motivational", icon: "⚡" },
   western: { id: "western", label: "🎸 Western", folder: "Western", icon: "🎸" },
-  instrumental: { id: "instrumental", label: "🎹 Instrumental", folder: "Instrumental", icon: "🎹" },
   fusion: { id: "fusion", label: "✨ Fusion", folder: "Fusion", icon: "✨" },
-  independent_album: { id: "independent_album", label: "💿 Independent Album", folder: "Independent Album", icon: "💿" },
-  film_album: { id: "film_album", label: "🎬 Album", folder: "Album", icon: "🎬" }
+  independent_album: { id: "independent_album", label: "💿 Independent Album", folder: "Independent Album", icon: "💿" }
 };
 
 function sanitizeFolderName(name) {
@@ -5483,10 +5485,10 @@ const ManualCategoryManager = {
   getAllCategories() {
     this._load();
     const builtInKeys = [
-      "melody", "kuthu", "love", "romantic", "sad_melody",
-      "folk", "folk_dance", "gaana", "rap", "hiphop", "classical",
-      "devotional", "motivational", "western", "instrumental", "fusion",
-      "independent_album", "film_album"
+      "melody", "kuthu", "keyboard", "instrumental", "film_album", "other",
+      "love", "romantic", "sad_melody", "folk", "folk_dance", "gaana",
+      "rap", "hiphop", "classical", "devotional", "motivational",
+      "western", "fusion", "independent_album"
     ];
     const list = builtInKeys.map(k => ({ ...GENRE_DEFINITIONS[k], isCustom: false }));
     for (const c of this._customCategories) {
@@ -6085,6 +6087,20 @@ const PlaylistManager = {
     pl.songIds = (pl.songIds || []).filter(id => id !== sid);
     if (pl.songsSnapshot) delete pl.songsSnapshot[sid];
     this._save();
+    // Safe removal: NEVER deletes the song's original audio file on device!
+    return true;
+  },
+
+  moveSong(playlistId, fromIndex, toIndex) {
+    this._load();
+    const pl = this.getById(playlistId);
+    if (!pl || !Array.isArray(pl.songIds)) return false;
+    if (fromIndex < 0 || fromIndex >= pl.songIds.length || toIndex < 0 || toIndex >= pl.songIds.length || fromIndex === toIndex) {
+      return false;
+    }
+    const [item] = pl.songIds.splice(fromIndex, 1);
+    pl.songIds.splice(toIndex, 0, item);
+    this._save();
     return true;
   },
 
@@ -6515,17 +6531,35 @@ function openSettingsModal() {
   UsageTracker.refreshUI();
 }
 
+const _expandedPlaylistIds = new Set();
+
 function renderPlaylistsModalList() {
   if (typeof document === "undefined") return;
   const listEl = document.getElementById("playlistsManagerList");
   if (!listEl) return;
   const playlists = PlaylistManager.getAll();
   if (playlists.length === 0) {
-    listEl.innerHTML = `<div class="tab-empty-msg">No playlists created yet. Create one above — downloads use its exact name as the folder (e.g. <strong>Downloads/My Playlist/</strong>).</div>`;
+    listEl.innerHTML = `<div class="tab-empty-msg">No playlists created yet. Create one above — downloads use its exact name as the folder (e.g. <strong>Downloads/My Playlist/</strong>). Removing a song from a playlist never deletes the device audio file.</div>`;
     return;
   }
   listEl.innerHTML = playlists.map(pl => {
     const st = PlaylistManager.getDownloadStatus(pl.id);
+    const isExpanded = _expandedPlaylistIds.has(pl.id);
+    const tracks = isExpanded ? PlaylistManager.getPlaylistSongs(pl.id) : [];
+    const tracksHTML = isExpanded ? `
+      <div class="pl-tracks-drawer" style="width:100%; margin-top:8px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.08); display:flex; flex-direction:column; gap:5px;">
+        ${tracks.length === 0 ? `<div style="font-size:0.74rem; color:var(--text-dim);">No songs yet — add songs via the category popup.</div>` : tracks.map((t, idx) => `
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:0.75rem; background:rgba(255,255,255,0.04); padding:5px 8px; border-radius:6px;">
+            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;">${idx + 1}. <strong>${escapeHTML(t.title || t.id)}</strong></span>
+            <div style="display:flex; gap:4px;">
+              <button type="button" class="btn btn-pill pl-move-up-btn" data-pl-id="${escapeAttr(pl.id)}" data-idx="${idx}" style="font-size:0.7rem; padding:2px 6px;" ${idx === 0 ? "disabled" : ""} title="Move Up">↑</button>
+              <button type="button" class="btn btn-pill pl-move-down-btn" data-pl-id="${escapeAttr(pl.id)}" data-idx="${idx}" style="font-size:0.7rem; padding:2px 6px;" ${idx === tracks.length - 1 ? "disabled" : ""} title="Move Down">↓</button>
+              <button type="button" class="btn btn-pill pl-rm-song-btn" data-pl-id="${escapeAttr(pl.id)}" data-song-id="${escapeAttr(t.id)}" style="font-size:0.7rem; padding:2px 6px; color:#fca5a5;" title="Remove from playlist (keeps original audio file safe)">✕</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    ` : "";
     return `
       <div class="playlist-mgr-card" data-pl-id="${escapeAttr(pl.id)}">
         <div class="playlist-mgr-info">
@@ -6537,13 +6571,59 @@ function renderPlaylistsModalList() {
         </div>
         <div class="playlist-mgr-actions">
           <button type="button" class="btn btn-pill pl-play-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px;">▶ Play</button>
+          <button type="button" class="btn btn-pill pl-tracks-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px;">${isExpanded ? "▲ Hide" : "🎶 Edit"}</button>
+          <button type="button" class="btn btn-pill pl-rename-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px;" title="Rename playlist">✏️</button>
           <button type="button" class="btn btn-pill pl-dl-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px;">⬇️ Download</button>
           <button type="button" class="btn btn-pill pl-zip-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px;">📦 ZIP</button>
           <button type="button" class="btn btn-pill pl-del-btn" data-pl-id="${escapeAttr(pl.id)}" style="font-size:0.74rem; padding:4px 10px; color:#fca5a5;">🗑️</button>
         </div>
+        ${tracksHTML}
       </div>
     `;
   }).join("");
+
+  listEl.querySelectorAll(".pl-tracks-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.plId;
+      if (_expandedPlaylistIds.has(id)) _expandedPlaylistIds.delete(id);
+      else _expandedPlaylistIds.add(id);
+      renderPlaylistsModalList();
+    });
+  });
+
+  listEl.querySelectorAll(".pl-rename-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const pl = PlaylistManager.getById(btn.dataset.plId);
+      if (!pl || typeof prompt !== "function") return;
+      const newName = prompt("Rename playlist:", pl.name);
+      if (newName && newName.trim() && PlaylistManager.rename(pl.id, newName.trim())) {
+        renderPlaylistsModalList();
+        showToast(`✏️ Renamed playlist to "${newName.trim()}"`, "success");
+      }
+    });
+  });
+
+  listEl.querySelectorAll(".pl-move-up-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const idx = parseInt(btn.dataset.idx, 10);
+      if (PlaylistManager.moveSong(btn.dataset.plId, idx, idx - 1)) renderPlaylistsModalList();
+    });
+  });
+
+  listEl.querySelectorAll(".pl-move-down-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const idx = parseInt(btn.dataset.idx, 10);
+      if (PlaylistManager.moveSong(btn.dataset.plId, idx, idx + 1)) renderPlaylistsModalList();
+    });
+  });
+
+  listEl.querySelectorAll(".pl-rm-song-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      PlaylistManager.removeSong(btn.dataset.plId, btn.dataset.songId);
+      renderPlaylistsModalList();
+      showToast("Removed from playlist (original audio file untouched).", "info");
+    });
+  });
 
   listEl.querySelectorAll(".pl-play-btn").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -6579,9 +6659,10 @@ function renderPlaylistsModalList() {
 
   listEl.querySelectorAll(".pl-del-btn").forEach(btn => {
     btn.addEventListener("click", () => {
+      _expandedPlaylistIds.delete(btn.dataset.plId);
       PlaylistManager.remove(btn.dataset.plId);
       renderPlaylistsModalList();
-      showToast("🗑️ Playlist removed.", "info");
+      showToast("🗑️ Playlist removed (original files untouched).", "info");
     });
   });
 }
@@ -8954,6 +9035,39 @@ function updateFeaturedPlayerUI(song) {
 
   if (DOM.featuredSoundwave) {
     DOM.featuredSoundwave.classList.toggle("playing", Boolean(AppState.isPlaying));
+  }
+
+  // Truthful dynamic audio quality/source badge — NEVER claim "320kbps Studio Master" unless source actually provides it!
+  if (typeof document !== "undefined") {
+    const fmtBadge = document.getElementById("featuredFormatBadge");
+    const smallPill = document.getElementById("featuredBadgePill");
+    const url = String(song.audio_url || "");
+    let longLabel = "🎧 Authorized Audio";
+    let shortLabel = "🎧 Audio";
+    if (song.source === "local") {
+      longLabel = "📱 Local Device Audio";
+      shortLabel = "📱 Local";
+    } else if (song.is_preview || url.includes("apple.com") || url.includes("preview")) {
+      longLabel = "⏱️ 30s Preview (Metadata Source)";
+      shortLabel = "⏱️ Preview";
+    } else if (/_320\./i.test(url)) {
+      longLabel = "⚡ 320kbps Stream (JioSaavn CDN)";
+      shortLabel = "⚡ 320k";
+    } else if (/_160\./i.test(url)) {
+      longLabel = "🎵 160kbps Stream";
+      shortLabel = "🎵 160k";
+    } else if (/_96\./i.test(url)) {
+      longLabel = "🍃 96kbps Stream";
+      shortLabel = "🍃 96k";
+    } else if (/_48\./i.test(url)) {
+      longLabel = "⚡ 48kbps Stream";
+      shortLabel = "⚡ 48k";
+    } else if (!url && !song.audio_file) {
+      longLabel = "ℹ️ Metadata Only (No Direct Audio)";
+      shortLabel = "ℹ️ Meta";
+    }
+    if (fmtBadge) fmtBadge.textContent = longLabel;
+    if (smallPill) smallPill.textContent = shortLabel;
   }
 
   resetFeaturedDownloadButton(song);
@@ -11854,13 +11968,15 @@ var ImportCenterManager = {
       if (barEl) barEl.style.width = `${pct}%`;
       if (percentEl) percentEl.textContent = `${pct}%`;
       if (detailEl) {
-        detailEl.textContent = `Processing: ${evt.lastProcessed || 'Tracks'} • Added: ${evt.stats.added} | Duplicates: ${evt.stats.duplicates} | Failed: ${evt.stats.failed}`;
+        detailEl.textContent = `Processing: ${evt.lastProcessed || 'Tracks'} • Imported: ${evt.stats.added || 0} | Skipped: ${evt.stats.skipped || 0} | Duplicates: ${evt.stats.duplicates || 0} | Failed: ${evt.stats.failed || 0}`;
       }
     } else if (evt.type === "complete") {
       if (barEl) barEl.style.width = "100%";
       if (percentEl) percentEl.textContent = "100%";
       if (detailEl) {
-        detailEl.textContent = `✅ Completed! Added: ${evt.stats?.added || 0} tracks (${evt.stats?.duplicates || 0} duplicates prevented)`;
+        const added = evt.stats?.added || 0;
+        const statusLead = added > 0 ? `✅ Completed! Imported: ${added}` : `ℹ️ Finished — 0 new tracks imported`;
+        detailEl.textContent = `${statusLead} | Skipped: ${evt.stats?.skipped || 0} | Duplicates: ${evt.stats?.duplicates || 0} | Failed: ${evt.stats?.failed || 0}`;
       }
     }
   },

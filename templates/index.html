@@ -7,8 +7,8 @@
   <title>Pranesh Music Hub - Modern Dark Music Experience</title>
   <meta name="description" content="Stream and directly download Tamil, Telugu, Hindi, Malayalam, Kannada, English and global hits in an ad-free ultra-modern dark theme." />
   <link rel="icon" type="image/png" href="static/images/pmh_logo_transparent.png" />
-  <link rel="stylesheet" href="static/css/style.css?v=4.8.0" />
-  <link rel="preload" href="static/js/songs_bootstrap.js?v=4.8.0" as="script" />
+  <link rel="stylesheet" href="static/css/style.css?v=4.9.0" />
+  <link rel="preload" href="static/js/songs_bootstrap.js?v=4.9.0" as="script" />
   <!-- Non-blocking Google Fonts (native system fonts render instantaneously) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -44,7 +44,7 @@
               type="search" 
               id="searchInput" 
               class="search-input" 
-              placeholder="Search songs, movie, artist..." 
+              placeholder="Search songs..." 
               autocomplete="off" 
               autocorrect="off"
               autocapitalize="off"
@@ -139,7 +139,7 @@
           <span class="status-pulse-dot"></span>
           <span id="featuredPlayerStatus">READY TO PLAY</span>
         </div>
-        <span class="featured-format-badge">⚡ 320kbps • Studio Master Audio</span>
+        <span id="featuredFormatBadge" class="featured-format-badge">🎧 Checking stream quality...</span>
       </div>
 
       <!-- Main Player Body (Artwork + Info + Seekbar + Controls) -->
@@ -168,7 +168,7 @@
               </div>
             </div>
             <div class="featured-track-actions">
-              <span class="featured-badge-pill">⚡ 320kbps</span>
+              <span id="featuredBadgePill" class="featured-badge-pill">🎧 Audio</span>
               <button id="featuredFavBtn" class="featured-fav-btn" title="Toggle Favourite">🤍</button>
             </div>
           </div>
@@ -824,16 +824,16 @@
       <!-- Real-time Database Overview Metrics -->
       <div class="import-metrics-strip">
         <div class="metric-card">
-          <span class="metric-val" id="metricTotalSongs">7,202+</span>
+          <span class="metric-val" id="metricTotalSongs">—</span>
           <span class="metric-lbl">Total Songs in Hub</span>
         </div>
         <div class="metric-card">
-          <span class="metric-val" id="metricLocalSongs">0</span>
+          <span class="metric-val" id="metricLocalSongs">—</span>
           <span class="metric-lbl">Local Audio Files</span>
         </div>
         <div class="metric-card">
-          <span class="metric-val" id="metricApiSongs">7,198</span>
-          <span class="metric-lbl">API &amp; Master Tracks</span>
+          <span class="metric-val" id="metricApiSongs">—</span>
+          <span class="metric-lbl">Catalogue &amp; API Tracks</span>
         </div>
         <div class="metric-card">
           <span class="metric-val" id="metricStreamingSongs">0</span>
@@ -1077,35 +1077,35 @@
 
             <!-- 3. Connected Providers Status Grid -->
             <div class="admin-providers-box">
-              <h4 class="admin-tool-title">🌐 Connected Metadata &amp; Audio Providers</h4>
+              <h4 class="admin-tool-title">🌐 Metadata &amp; Audio Providers (Actual Connection Mode)</h4>
               <div class="admin-providers-grid">
                 <div class="admin-provider-item status-online">
                   <span class="provider-dot online"></span>
-                  <div><strong>JioSaavn API</strong> - Direct 320kbps full-length CDN audio</div>
+                  <div><strong>JioSaavn Public Endpoints</strong> - Direct CDN stream fallback (availability varies by track)</div>
                 </div>
                 <div class="admin-provider-item status-online">
                   <span class="provider-dot online"></span>
-                  <div><strong>Apple iTunes Music</strong> - High-resolution previews &amp; metadata</div>
+                  <div><strong>Apple iTunes Search API</strong> - Public metadata &amp; 30s previews (non-downloadable)</div>
                 </div>
                 <div class="admin-provider-item status-online">
                   <span class="provider-dot online"></span>
-                  <div><strong>MusicBrainz API</strong> - Open community discography database</div>
+                  <div><strong>MusicBrainz API</strong> - Open discography metadata (rate-limited)</div>
+                </div>
+                <div class="admin-provider-item">
+                  <span class="provider-dot" style="background:#f59e0b;"></span>
+                  <div><strong>Deezer API</strong> - Requires backend proxy on browser (CORS restricted on GitHub Pages)</div>
+                </div>
+                <div class="admin-provider-item">
+                  <span class="provider-dot" style="background:#f59e0b;"></span>
+                  <div><strong>Spotify Metadata</strong> - Requires API key/backend for official Web API; non-downloadable</div>
+                </div>
+                <div class="admin-provider-item">
+                  <span class="provider-dot" style="background:#f59e0b;"></span>
+                  <div><strong>YouTube Music Metadata</strong> - Requires Data API key/backend; non-downloadable</div>
                 </div>
                 <div class="admin-provider-item status-online">
                   <span class="provider-dot online"></span>
-                  <div><strong>Deezer Music API</strong> - Authorized streaming preview streams</div>
-                </div>
-                <div class="admin-provider-item status-online">
-                  <span class="provider-dot online"></span>
-                  <div><strong>Spotify Web API</strong> - Authorized web streaming metadata (Non-downloadable)</div>
-                </div>
-                <div class="admin-provider-item status-online">
-                  <span class="provider-dot online"></span>
-                  <div><strong>YouTube Music API</strong> - Licensed video/audio metadata (Non-downloadable)</div>
-                </div>
-                <div class="admin-provider-item status-online">
-                  <span class="provider-dot online"></span>
-                  <div><strong>Local Storage (IndexedDB)</strong> - High-speed binary Blob &amp; JSON persistence</div>
+                  <div><strong>Browser-Local Storage (IndexedDB v2)</strong> - Persists locally on this device (not cloud-synced)</div>
                 </div>
               </div>
             </div>
@@ -1159,7 +1159,7 @@
       <!-- Live Playback-Duration Usage Metrics (Strictly in Seconds) -->
       <div class="settings-section-block">
         <div class="settings-section-title">⏱️ Actual Playback Usage (Calculated in Seconds)</div>
-        <p class="settings-hint">Tracks real listening time only — paused time, seeks, and duplicate events are excluded.</p>
+        <p class="settings-hint">Tracks real listening time only — paused time, seeks, and duplicate events are excluded. <strong>Storage note:</strong> Settings, favourites, playlists, categories, and usage history are stored locally in this browser (not cloud-synced across devices).</p>
         <div class="usage-kpi-grid">
           <div class="usage-kpi-card">
             <span class="usage-kpi-val" id="usageTotalSeconds">0s</span>
@@ -1324,10 +1324,10 @@
   <input type="file" id="favImportInput" accept=".json" style="display: none;" />
 
   <!-- Fast Non-Blocking Bootstrap (12KB initial catalogue; 494KB gzipped compact 7,242-track DB loads on idle/search!) -->
-  <script src="static/js/db.js?v=4.8.0" defer></script>
-  <script src="static/js/import_engine.js?v=4.8.0" defer></script>
-  <script src="static/js/indian_massive_catalogue.js?v=4.8.0" defer></script>
-  <script src="static/js/songs_bootstrap.js?v=4.8.0" defer></script>
-  <script src="static/js/app.js?v=4.8.0" defer></script>
+  <script src="static/js/db.js?v=4.9.0" defer></script>
+  <script src="static/js/import_engine.js?v=4.9.0" defer></script>
+  <script src="static/js/indian_massive_catalogue.js?v=4.9.0" defer></script>
+  <script src="static/js/songs_bootstrap.js?v=4.9.0" defer></script>
+  <script src="static/js/app.js?v=4.9.0" defer></script>
 </body>
 </html>
