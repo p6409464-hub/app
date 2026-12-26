@@ -1225,8 +1225,9 @@ function setupEventListeners() {
     }
   });
 
-  // Sticky Player Scroll Listener (Optimized via requestAnimationFrame for 60fps/120fps mobile scrolling)
+  // Sticky Player Scroll Listener (state-cached + rAF so scroll never triggers redundant reflows)
   let scrollTicking = false;
+  let lastScrolledState = null;
   window.addEventListener("scroll", () => {
     if (!DOM.featuredPlayerSection) return;
     if (!scrollTicking) {
@@ -1234,10 +1235,9 @@ function setupEventListeners() {
       const checkScroll = () => {
         const scrollTop = (typeof window !== "undefined" && (window.pageYOffset || (document.documentElement && document.documentElement.scrollTop) || 0));
         const isScrolled = scrollTop > 30;
-        if (isScrolled) {
-          DOM.featuredPlayerSection.classList.add("is-scrolled");
-        } else {
-          DOM.featuredPlayerSection.classList.remove("is-scrolled");
+        if (isScrolled !== lastScrolledState) {
+          lastScrolledState = isScrolled;
+          DOM.featuredPlayerSection.classList.toggle("is-scrolled", isScrolled);
         }
         scrollTicking = false;
       };
@@ -3278,7 +3278,7 @@ function _appendCatalogueChunksAsync(rawList, onDone) {
     if (onDone) onDone(0);
     return;
   }
-  const CHUNK_SIZE = 350;
+  const CHUNK_SIZE = 200;
   let offset = 0;
   const added = [];
 
@@ -3316,14 +3316,17 @@ function _appendCatalogueChunksAsync(rawList, onDone) {
     }
     offset = end;
     if (offset < rawList.length) {
-      setTimeout(processSlice, 16);
+      if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+        window.requestIdleCallback(processSlice, { timeout: 120 });
+      } else {
+        setTimeout(processSlice, 24);
+      }
       return;
     }
     if (added.length > 0) {
       const combined = [...(AppState.masterSongs || []), ...added];
       AppState.masterSongs = Object.freeze(combined);
       AppState.songs = combined;
-      // Rebuild vocab first-char buckets cleanly once
       if (_catalogueVocabMap) {
         _catalogueVocabByCanonFirstChar = new Map();
         for (const [w, freq] of _catalogueVocabMap.entries()) {
@@ -3333,47 +3336,110 @@ function _appendCatalogueChunksAsync(rawList, onDone) {
           _catalogueVocabByCanonFirstChar.get(c).push([w, freq]);
         }
       }
-      // Refresh active search results seamlessly if user typed while catalogue was still streaming in
       if (AppState.searchQuery && AppState.searchQuery.trim().length >= 2) {
         executeSearch(AppState.searchQuery, { fromTyping: true });
       }
-      console.log(`[MusicHub] Background catalogue ready: ${AppState.masterSongs.length} total tracks.`);
+      console.log(`[MusicHub] Background compact catalogue ready: ${AppState.masterSongs.length} total tracks.`);
     }
     if (onDone) onDone(added.length);
   };
 
-  setTimeout(processSlice, 16);
+  if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(processSlice, { timeout: 120 });
+  } else {
+    setTimeout(processSlice, 24);
+  }
+}
+
+function _expandCompactCatalogue(payload) {
+  if (!payload || !Array.isArray(payload.rows)) return [];
+  const langs = payload.langs || [];
+  const types = payload.types || [];
+  const eras = payload.eras || [];
+  return payload.rows.map(r => {
+    const flags = r[11] || 0;
+    const lang = r[6] >= 0 ? (langs[r[6]] || "") : "";
+    const dur = r[5] || 0;
+    const sections = [];
+    if (flags & 4) sections.push("trending");
+    if (flags & 8) sections.push("recent");
+    return {
+      id: r[0],
+      title: r[1],
+      artist: r[2],
+      album: r[3],
+      year: r[4],
+      duration: dur,
+      duration_str: dur ? formatTime(dur) : "",
+      language: lang,
+      type: r[7] >= 0 ? (types[r[7]] || "") : "",
+      era: r[8] >= 0 ? (eras[r[8]] || "") : "",
+      cover_url: r[9],
+      audio_url: r[10],
+      download_authorized: Boolean(flags & 1),
+      is_preview: Boolean(flags & 2),
+      source: r[12] || "",
+      category: r[13] || (lang ? `${lang} Songs` : ""),
+      sections
+    };
+  });
+}
+
+function ensureFullCatalogueLoaded() {
+  if (_fullCatalogueLoadStarted) return;
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  if (window.CATALOGUE_SONGS && Array.isArray(window.CATALOGUE_SONGS) && window.CATALOGUE_SONGS.length > 100) return;
+  _fullCatalogueLoadStarted = true;
+
+  // Prefer ultra-compact gzipped JSON (494 KB gz vs 771 KB gz / 6.89 MB raw JS!)
+  if (typeof fetch === "function") {
+    fetch("static/js/songs_compact.json?v=4.8.0")
+      .then(res => (res.ok ? res.json() : Promise.reject(new Error("compact fetch failed"))))
+      .then(payload => {
+        const expanded = _expandCompactCatalogue(payload);
+        if (expanded.length > 0) {
+          window.CATALOGUE_SONGS = expanded;
+          _appendCatalogueChunksAsync(expanded);
+        }
+      })
+      .catch(() => {
+        // Fallback to legacy songs_data.js only if compact JSON is unavailable
+        if (typeof document.createElement === "function" && document.body) {
+          const script = document.createElement("script");
+          script.src = "static/js/songs_data.js?v=4.3.0";
+          script.async = true;
+          script.onload = () => {
+            if (window.CATALOGUE_SONGS && Array.isArray(window.CATALOGUE_SONGS)) {
+              _appendCatalogueChunksAsync(window.CATALOGUE_SONGS);
+            }
+          };
+          document.body.appendChild(script);
+        }
+      });
+  }
 }
 
 function scheduleFullCatalogueLoad() {
   if (_fullCatalogueLoadStarted) return;
-  if (typeof window === "undefined" || typeof document === "undefined" || typeof document.createElement !== "function") return;
+  if (typeof window === "undefined" || typeof document === "undefined") return;
   if (window.CATALOGUE_SONGS && Array.isArray(window.CATALOGUE_SONGS) && window.CATALOGUE_SONGS.length > 100) return;
-  _fullCatalogueLoadStarted = true;
 
-  const startFetch = () => {
-    const script = document.createElement("script");
-    script.src = "static/js/songs_data.js?v=4.3.0";
-    script.async = true;
-    script.onload = () => {
-      if (window.CATALOGUE_SONGS && Array.isArray(window.CATALOGUE_SONGS)) {
-        _appendCatalogueChunksAsync(window.CATALOGUE_SONGS);
-      }
-    };
-    script.onerror = () => {
-      console.warn("[MusicHub] Background songs_data.js load failed; continuing with bootstrap + live API search.");
-    };
-    if (document.body && typeof document.body.appendChild === "function") {
-      document.body.appendChild(script);
-    }
-  };
-
-  // Start after first interactive paint so homepage feels instantaneous!
-  if (typeof window.requestIdleCallback === "function") {
-    window.requestIdleCallback(startFetch, { timeout: 600 });
-  } else {
-    setTimeout(startFetch, 120);
+  // Wait until user interacts (search focus / browse) OR 1.2s idle so first paint & taps are 100% instant!
+  const trigger = () => ensureFullCatalogueLoaded();
+  const si = document.getElementById("searchInput");
+  if (si && typeof si.addEventListener === "function") {
+    si.addEventListener("focus", trigger, { once: true, passive: true });
+    si.addEventListener("input", trigger, { once: true, passive: true });
   }
+  if (typeof window.requestIdleCallback === "function") {
+    setTimeout(() => window.requestIdleCallback(trigger, { timeout: 2000 }), 1200);
+  } else {
+    setTimeout(trigger, 1400);
+  }
+}
+
+if (typeof window !== "undefined") {
+  window._ensureFullCatalogueLoaded = ensureFullCatalogueLoaded;
 }
 
 function loadCatalogue() {

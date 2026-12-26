@@ -7,11 +7,13 @@
   <title>Pranesh Music Hub - Modern Dark Music Experience</title>
   <meta name="description" content="Stream and directly download Tamil, Telugu, Hindi, Malayalam, Kannada, English and global hits in an ad-free ultra-modern dark theme." />
   <link rel="icon" type="image/png" href="static/images/pmh_logo_transparent.png" />
-  <link rel="stylesheet" href="static/css/style.css?v=4.7.0" />
-  <!-- Google Fonts: Inter -->
+  <link rel="stylesheet" href="static/css/style.css?v=4.8.0" />
+  <link rel="preload" href="static/js/songs_bootstrap.js?v=4.8.0" as="script" />
+  <!-- Non-blocking Google Fonts (native system fonts render instantaneously) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" /></noscript>
 </head>
 <body>
 
@@ -42,7 +44,7 @@
               type="search" 
               id="searchInput" 
               class="search-input" 
-              placeholder="Search songs, movie, artist, Tamil / English..." 
+              placeholder="Search songs, movie, artist..." 
               autocomplete="off" 
               autocorrect="off"
               autocapitalize="off"
@@ -1321,11 +1323,11 @@
   <!-- Hidden file input for Favourites JSON Import -->
   <input type="file" id="favImportInput" accept=".json" style="display: none;" />
 
-  <!-- Fast Non-Blocking Bootstrap (30KB initial catalogue; full 7,242-track DB loads asynchronously in idle chunks!) -->
-  <script src="static/js/db.js?v=4.7.0" defer></script>
-  <script src="static/js/import_engine.js?v=4.7.0" defer></script>
-  <script src="static/js/indian_massive_catalogue.js?v=4.7.0" defer></script>
-  <script src="static/js/songs_bootstrap.js?v=4.7.0" defer></script>
-  <script src="static/js/app.js?v=4.7.0" defer></script>
+  <!-- Fast Non-Blocking Bootstrap (12KB initial catalogue; 494KB gzipped compact 7,242-track DB loads on idle/search!) -->
+  <script src="static/js/db.js?v=4.8.0" defer></script>
+  <script src="static/js/import_engine.js?v=4.8.0" defer></script>
+  <script src="static/js/indian_massive_catalogue.js?v=4.8.0" defer></script>
+  <script src="static/js/songs_bootstrap.js?v=4.8.0" defer></script>
+  <script src="static/js/app.js?v=4.8.0" defer></script>
 </body>
 </html>

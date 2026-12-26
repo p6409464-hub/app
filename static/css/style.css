@@ -77,10 +77,9 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   background-color: var(--bg-deep);
   background-image: 
-    radial-gradient(at 10% 20%, rgba(124, 58, 237, 0.18) 0px, transparent 50%),
-    radial-gradient(at 90% 10%, rgba(59, 130, 246, 0.15) 0px, transparent 50%),
-    radial-gradient(at 50% 80%, rgba(236, 72, 153, 0.12) 0px, transparent 50%);
-  background-attachment: fixed;
+    radial-gradient(at 10% 20%, rgba(124, 58, 237, 0.16) 0px, transparent 50%),
+    radial-gradient(at 90% 10%, rgba(59, 130, 246, 0.13) 0px, transparent 50%),
+    radial-gradient(at 50% 80%, rgba(236, 72, 153, 0.10) 0px, transparent 50%);
   color: var(--text-main);
   min-height: 100vh;
   padding-bottom: calc(var(--player-height) + 40px);
@@ -452,7 +451,7 @@ body {
   overflow: hidden;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  transition: all 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: padding 0.2s ease, border-radius 0.2s ease, border-color 0.2s ease;
 }
 
 /* Scrolled / Docked Sticky State: Play Button Stays in the Exact Same Place */
@@ -6084,5 +6083,29 @@ body {
   }
   .featured-soundwave-bars.playing .sw-bar {
     will-change: transform;
+  }
+  /* Kill all idle infinite CPU/GPU animations on mobile & touch devices */
+  .sw-spectrum-bar,
+  .hero-headphones-img,
+  .status-pulse-dot,
+  .fav-banner-heart-btn,
+  .fav-wave-line,
+  .wave-line {
+    animation: none !important;
+  }
+  .front-section {
+    content-visibility: auto;
+    contain-intrinsic-size: 240px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sw-spectrum-bar,
+  .hero-headphones-img,
+  .status-pulse-dot,
+  .fav-banner-heart-btn,
+  .fav-wave-line,
+  .wave-line {
+    animation: none !important;
   }
 }
