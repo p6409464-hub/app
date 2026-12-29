@@ -366,6 +366,9 @@ function initializeApp() {
   if (typeof PlaylistManager !== "undefined") PlaylistManager.init();
   setupEventListeners();
   loadCatalogue();
+  if (typeof ManualCategoryManager !== "undefined" && typeof ManualCategoryManager.hydrateFromIndexedDB === "function") {
+    ManualCategoryManager.hydrateFromIndexedDB();
+  }
   updateDownloadQualityUI();
   refreshCategoryFilterDropdowns();
   if (typeof DownloadSyncManager !== "undefined" && typeof DownloadSyncManager.init === "function") {
@@ -680,14 +683,28 @@ function setupEventListeners() {
     });
   });
 
-  // Type / Mood Chips
+  // Type / Mood Chips — switch cleanly to the selected manual category collection
   if (DOM.typeChips) {
     DOM.typeChips.forEach(chip => {
       chip.addEventListener("click", () => {
         DOM.typeChips.forEach(c => c.classList.remove("active"));
         chip.classList.add("active");
-        AppState.activeType = chip.dataset.type || "all";
+        const nextType = chip.dataset.type || "all";
+        AppState.activeType = nextType;
         AppState.currentPage = 1;
+        // When opening a manual category (e.g. Melody, Kuthu, Keyboard), clear stale search/era/section filters so every added song is visible!
+        if (nextType !== "all" && nextType !== "spotify") {
+          AppState.activeSection = "all";
+          AppState.activeLanguage = "all";
+          if (AppState.searchQuery) {
+            AppState.searchQuery = "";
+            if (DOM.searchInput) DOM.searchInput.value = "";
+            if (DOM.clearSearchBtn) DOM.clearSearchBtn.style.display = "none";
+          }
+          updateActivePills();
+          renderContent();
+          return;
+        }
         if (AppState.searchQuery) {
           executeSearch(AppState.searchQuery);
         } else {
@@ -5456,14 +5473,70 @@ function slugifyCategoryId(name) {
     .substring(0, 48) || `cat_${Date.now()}`;
 }
 
+const MANUAL_CATEGORY_SONGS_STORAGE_KEY = "pranesh_hub_manual_category_songs";
+
+function _buildSongSnapshot(song) {
+  if (!song || typeof song !== "object" || !song.id) return null;
+  return {
+    id: String(song.id),
+    title: String(song.title || song.name || "Untitled Song"),
+    artist: String(song.artist || song.singer || ""),
+    album: String(song.album || song.movie || ""),
+    year: song.year || "",
+    duration: Number(song.duration) || 0,
+    duration_str: song.duration_str || "",
+    language: String(song.language || ""),
+    era: String(song.era || ""),
+    cover_url: String(song.cover_url || "static/images/only_friends_theme.svg"),
+    audio_url: String(song.audio_url || ""),
+    audio_file: String(song.audio_file || ""),
+    download_authorized: Boolean(song.download_authorized),
+    source: String(song.source || ""),
+    is_preview: Boolean(song.is_preview)
+  };
+}
+
+function _getSongStableFingerprint(song) {
+  if (!song || typeof song !== "object") return "";
+  const cleanPart = (v) => String(v || "").toLowerCase().replace(/[^a-z0-9\u0B80-\u0BFF]+/g, " ").trim();
+  const t = cleanPart(song.title || song.name);
+  const a = cleanPart(song.artist || song.singer);
+  const al = cleanPart(song.album || song.movie);
+  if (!t) return "";
+  return `${t}::${a}::${al}`;
+}
+
+function _safePersistVerify(key, value) {
+  if (typeof localStorage === "undefined") return true;
+  try {
+    const serialized = JSON.stringify(value);
+    localStorage.setItem(key, serialized);
+    return localStorage.getItem(key) === serialized;
+  } catch (err) {
+    console.error(`[ManualCategoryManager] Failed to persist ${key}:`, err);
+    return false;
+  }
+}
+
+function _getMusicDB() {
+  if (typeof MusicDB !== "undefined" && MusicDB) return MusicDB;
+  if (typeof window !== "undefined" && window.MusicDB) return window.MusicDB;
+  return null;
+}
+
 const ManualCategoryManager = {
   _assignments: null,
+  _songSnapshots: null,
   _customCategories: null,
 
   _load() {
     if (this._assignments === null) {
       const raw = safeGetStorage(MANUAL_CATEGORIES_STORAGE_KEY, {});
       this._assignments = (raw && typeof raw === "object" && !Array.isArray(raw)) ? { ...raw } : {};
+    }
+    if (this._songSnapshots === null) {
+      const rawSnaps = safeGetStorage(MANUAL_CATEGORY_SONGS_STORAGE_KEY, {});
+      this._songSnapshots = (rawSnaps && typeof rawSnaps === "object" && !Array.isArray(rawSnaps)) ? { ...rawSnaps } : {};
     }
     if (this._customCategories === null) {
       const rawCustom = safeGetStorage(CUSTOM_CATEGORIES_STORAGE_KEY, []);
@@ -5474,11 +5547,79 @@ const ManualCategoryManager = {
   },
 
   _saveAssignments() {
-    safeSetStorage(MANUAL_CATEGORIES_STORAGE_KEY, this._assignments || {});
+    const ok = _safePersistVerify(MANUAL_CATEGORIES_STORAGE_KEY, this._assignments || {});
+    const db = _getMusicDB();
+    if (ok && db && typeof db.putSetting === "function") {
+      db.putSetting("manual_categories_map", { ...(this._assignments || {}) }).catch(() => {});
+    }
+    return ok;
+  },
+
+  _saveSnapshots() {
+    const ok = _safePersistVerify(MANUAL_CATEGORY_SONGS_STORAGE_KEY, this._songSnapshots || {});
+    const db = _getMusicDB();
+    if (ok && db && typeof db.putSetting === "function") {
+      db.putSetting("manual_category_songs", { ...(this._songSnapshots || {}) }).catch(() => {});
+    }
+    return ok;
   },
 
   _saveCustom() {
-    safeSetStorage(CUSTOM_CATEGORIES_STORAGE_KEY, this._customCategories || []);
+    const ok = _safePersistVerify(CUSTOM_CATEGORIES_STORAGE_KEY, this._customCategories || []);
+    const db = _getMusicDB();
+    if (ok && db && typeof db.putSetting === "function") {
+      db.putSetting("manual_custom_categories", [...(this._customCategories || [])]).catch(() => {});
+    }
+    return ok;
+  },
+
+  // Recover persistent category assignments & song snapshots from IndexedDB if localStorage was cleared
+  async hydrateFromIndexedDB() {
+    const db = _getMusicDB();
+    if (!db || typeof db.getSetting !== "function") return false;
+    this._load();
+    let changed = false;
+    try {
+      const dbCustom = await db.getSetting("manual_custom_categories");
+      if (Array.isArray(dbCustom) && dbCustom.length > 0 && this._customCategories.length === 0) {
+        this._customCategories = dbCustom.filter(c => c && c.id && c.label && c.id !== "uncategorized");
+        _safePersistVerify(CUSTOM_CATEGORIES_STORAGE_KEY, this._customCategories);
+        changed = true;
+      }
+      const dbMap = await db.getSetting("manual_categories_map");
+      if (dbMap && typeof dbMap === "object" && !Array.isArray(dbMap)) {
+        for (const [sid, cat] of Object.entries(dbMap)) {
+          if (sid && cat && !this._assignments[sid]) {
+            this._assignments[sid] = cat;
+            changed = true;
+          }
+        }
+        if (changed) _safePersistVerify(MANUAL_CATEGORIES_STORAGE_KEY, this._assignments);
+      }
+      const dbSnaps = await db.getSetting("manual_category_songs");
+      if (dbSnaps && typeof dbSnaps === "object" && !Array.isArray(dbSnaps)) {
+        let snapChanged = false;
+        for (const [sid, snap] of Object.entries(dbSnaps)) {
+          if (sid && snap && !this._songSnapshots[sid]) {
+            this._songSnapshots[sid] = snap;
+            snapChanged = true;
+          }
+        }
+        if (snapChanged) {
+          _safePersistVerify(MANUAL_CATEGORY_SONGS_STORAGE_KEY, this._songSnapshots);
+          changed = true;
+        }
+      }
+      if (changed) {
+        refreshCategoryFilterDropdowns();
+        if (AppState.activeType && AppState.activeType !== "all") {
+          renderContent();
+        }
+      }
+    } catch (err) {
+      console.warn("[ManualCategoryManager] IndexedDB hydrate notice:", err.message || err);
+    }
+    return changed;
   },
 
   // Returns ONLY real user-selectable categories — NEVER includes "Uncategorized"!
@@ -5522,6 +5663,13 @@ const ManualCategoryManager = {
     return null;
   },
 
+  // Normalize "sad" alias to stored "sad_melody" when checking categories
+  _normalizeCatId(catId) {
+    if (!catId || catId === "uncategorized" || catId === "none") return null;
+    if (catId === "sad") return "sad_melody";
+    return String(catId);
+  },
+
   // Returns assigned category ID or null when unassigned (NEVER returns "uncategorized"!)
   getCategory(songOrId) {
     this._load();
@@ -5541,12 +5689,113 @@ const ManualCategoryManager = {
     return this.getCategory(songOrId) !== null;
   },
 
+  // Check if a song is ALREADY inside targetCatId (by stable ID OR title+artist+album fingerprint)
+  findDuplicateInCategory(songOrId, catId) {
+    this._load();
+    const targetCat = this._normalizeCatId(catId);
+    if (!songOrId || !targetCat) return null;
+    const incomingId = (typeof songOrId === "object") ? String(songOrId.id || "") : String(songOrId);
+    const incomingSong = (typeof songOrId === "object")
+      ? songOrId
+      : (this._songSnapshots[incomingId] || (AppState.masterSongs || []).find(s => String(s.id) === incomingId) || null);
+    const incomingFp = _getSongStableFingerprint(incomingSong);
+
+    for (const [existingId, existingCat] of Object.entries(this._assignments)) {
+      if (this._normalizeCatId(existingCat) !== targetCat) continue;
+      if (incomingId && existingId === incomingId) {
+        return { existingId, reason: "id" };
+      }
+      if (incomingFp) {
+        const existingObj = this._songSnapshots[existingId] || (AppState.masterSongs || []).find(s => String(s.id) === existingId);
+        if (existingObj && _getSongStableFingerprint(existingObj) === incomingFp) {
+          return { existingId, reason: "metadata" };
+        }
+      }
+    }
+    return null;
+  },
+
+  // Single Source of Truth for retrieving & displaying all songs inside a manual category!
+  // Resolves from AppState.masterSongs FIRST, then falls back to persisted _songSnapshots
+  // so online/search-discovered/bootstrap songs NEVER disappear from Melody or any category!
+  getSongsInCategory(catId) {
+    this._load();
+    const targetCat = this._normalizeCatId(catId);
+    if (!targetCat) return [];
+    const results = [];
+    const seenIds = new Set();
+    const seenFps = new Set();
+    const masterList = (typeof AppState !== "undefined" && Array.isArray(AppState.masterSongs)) ? AppState.masterSongs : [];
+    const masterMap = new Map();
+    for (let i = 0; i < masterList.length; i++) {
+      const ms = masterList[i];
+      if (ms && ms.id) masterMap.set(String(ms.id), ms);
+    }
+
+    for (const [sid, assignedCat] of Object.entries(this._assignments)) {
+      if (this._normalizeCatId(assignedCat) !== targetCat) continue;
+      if (seenIds.has(sid)) continue;
+      const songObj = masterMap.get(sid) || this._songSnapshots[sid] || null;
+      if (!songObj) continue;
+      const fp = _getSongStableFingerprint(songObj);
+      if (fp && seenFps.has(fp)) continue;
+      seenIds.add(sid);
+      if (fp) seenFps.add(fp);
+      results.push(songObj);
+    }
+    return results;
+  },
+
   // Returns the sanitized manual category folder name, or "" if no category is assigned yet
   getFolderName(songOrId) {
     const catId = this.getCategory(songOrId);
     if (!catId) return "";
     const def = this.getDefinition(catId);
     return def ? sanitizeFolderName(def.folder || "") : "";
+  },
+
+  // Explicit Add / Move with duplicate prevention & verified persistence!
+  // Returns { ok, duplicate, category, existingId, error }
+  addSongToCategory(songOrId, catId) {
+    this._load();
+    const id = (typeof songOrId === "string" || typeof songOrId === "number")
+      ? String(songOrId)
+      : (songOrId && songOrId.id ? String(songOrId.id) : "");
+    const targetCat = this._normalizeCatId(catId);
+    if (!id) return { ok: false, duplicate: false, error: "missing_song_id" };
+    if (!targetCat) return { ok: false, duplicate: false, error: "missing_category" };
+
+    // Duplicate Prevention: check ID AND title+artist+album fingerprint BEFORE saving!
+    const dup = this.findDuplicateInCategory(songOrId, targetCat);
+    if (dup) {
+      return { ok: false, duplicate: true, category: targetCat, existingId: dup.existingId, reason: dup.reason };
+    }
+
+    const prevCat = this._assignments[id];
+    const prevSnap = this._songSnapshots[id];
+    const hadPrevCat = Object.prototype.hasOwnProperty.call(this._assignments, id);
+    const hadPrevSnap = Object.prototype.hasOwnProperty.call(this._songSnapshots, id);
+
+    // Save assignment + persistent song object snapshot (never deletes previously added songs!)
+    this._assignments[id] = targetCat;
+    const songObj = (typeof songOrId === "object")
+      ? songOrId
+      : ((typeof AppState !== "undefined" && Array.isArray(AppState.masterSongs)) ? AppState.masterSongs.find(s => String(s.id) === id) : null);
+    if (songObj) {
+      const snap = _buildSongSnapshot(songObj);
+      if (snap) this._songSnapshots[id] = snap;
+    }
+
+    const savedMap = this._saveAssignments();
+    const savedSnap = this._saveSnapshots();
+    if (!savedMap || !savedSnap) {
+      // Roll back in-memory state if storage write failed!
+      if (hadPrevCat) this._assignments[id] = prevCat; else delete this._assignments[id];
+      if (hadPrevSnap) this._songSnapshots[id] = prevSnap; else delete this._songSnapshots[id];
+      return { ok: false, duplicate: false, error: "storage_write_failed" };
+    }
+
+    return { ok: true, duplicate: false, category: targetCat, movedFrom: prevCat || null };
   },
 
   setCategory(songOrId, catId) {
@@ -5557,13 +5806,23 @@ const ManualCategoryManager = {
     if (!id) return null;
 
     if (!catId || catId === "uncategorized" || catId === "none") {
+      const prevCat = this._assignments[id];
+      const prevSnap = this._songSnapshots[id];
       delete this._assignments[id];
-      this._saveAssignments();
+      delete this._songSnapshots[id];
+      const okA = this._saveAssignments();
+      const okS = this._saveSnapshots();
+      if (!okA || !okS) {
+        if (prevCat !== undefined) this._assignments[id] = prevCat;
+        if (prevSnap !== undefined) this._songSnapshots[id] = prevSnap;
+        return prevCat || null;
+      }
       return null;
     }
-    this._assignments[id] = catId;
-    this._saveAssignments();
-    return catId;
+
+    const res = this.addSongToCategory(songOrId, catId);
+    if (res.ok || res.duplicate) return this._normalizeCatId(catId);
+    return null;
   },
 
   removeCategory(songOrId) {
@@ -5603,11 +5862,15 @@ const ManualCategoryManager = {
     for (const songId of Object.keys(this._assignments)) {
       if (this._assignments[songId] === catId) {
         delete this._assignments[songId];
+        delete this._songSnapshots[songId];
         changed = true;
       }
     }
     this._saveCustom();
-    if (changed) this._saveAssignments();
+    if (changed) {
+      this._saveAssignments();
+      this._saveSnapshots();
+    }
     refreshCategoryFilterDropdowns();
     return true;
   },
@@ -6370,35 +6633,73 @@ function openCategoryPickerModal(song, options = {}) {
   };
 
   const commitCategory = (catId, runCallback = true) => {
-    const appliedId = ManualCategoryManager.setCategory(song, catId);
-    const def = appliedId ? ManualCategoryManager.getDefinition(appliedId) : null;
     const escapedId = String(song.id).replace(/"/g, '\\"');
-    document.querySelectorAll(`.card-category-picker-btn[data-id="${escapedId}"]`).forEach(el => {
-      if (def) {
-        el.textContent = def.label;
-        el.title = `Manual category: ${def.label} (Downloads/${def.folder}/) — Tap or long-press to change`;
-        el.classList.add("is-assigned");
-        el.classList.remove("is-unassigned");
-      } else {
-        el.textContent = "＋ Category";
-        el.title = "Long-press song or tap to assign a manual category";
-        el.classList.remove("is-assigned");
-        el.classList.add("is-unassigned");
+    const updateBadges = (def) => {
+      document.querySelectorAll(`.card-category-picker-btn[data-id="${escapedId}"]`).forEach(el => {
+        if (def) {
+          el.textContent = def.label;
+          el.title = `Manual category: ${def.label} (Downloads/${def.folder}/) — Tap or long-press to change`;
+          el.classList.add("is-assigned");
+          el.classList.remove("is-unassigned");
+        } else {
+          el.textContent = "＋ Category";
+          el.title = "Long-press song or tap to assign a manual category";
+          el.classList.remove("is-assigned");
+          el.classList.add("is-unassigned");
+        }
+      });
+    };
+
+    if (!catId || catId === "uncategorized" || catId === "none") {
+      const removedPrev = ManualCategoryManager.getCategory(song);
+      const prevDef = removedPrev ? ManualCategoryManager.getDefinition(removedPrev) : null;
+      const prevLabel = prevDef ? prevDef.folder : "category";
+      ManualCategoryManager.removeCategory(song);
+      if (ManualCategoryManager.hasCategory(song)) {
+        showToast(`❌ Failed to remove "${song.title}" from ${prevLabel}. Please try again.`, "error");
+        return;
       }
-    });
+      updateBadges(null);
+      showToast(`🗑️ Removed "${song.title}" from ${prevLabel}.`, "info");
+      closeModal();
+      if ((AppState.activeType && AppState.activeType !== "all") || (AppState.favActiveType && AppState.favActiveType !== "all")) {
+        renderContent();
+      }
+      return;
+    }
+
+    const res = ManualCategoryManager.addSongToCategory(song, catId);
+    const def = ManualCategoryManager.getDefinition(catId);
+    const catName = def ? def.folder : String(catId);
+
+    if (res.duplicate) {
+      showToast(`ℹ️ This song is already in ${catName}`, "warning");
+      closeModal();
+      if (runCallback && def && onConfirmCallback) {
+        onConfirmCallback(catId, def);
+      }
+      return;
+    }
+
+    if (!res.ok) {
+      showToast(`❌ Could not save "${song.title}" to ${catName}. Storage write failed.`, "error");
+      return;
+    }
+
+    updateBadges(def);
     showToast(
-      def
-        ? `✅ "${song.title}" assigned to ${def.label} → Downloads/${def.folder}/`
-        : `🗑️ Category removed from "${song.title}".`,
+      catName === "Melody"
+        ? `✅ Added to Melody successfully`
+        : `✅ Added to ${catName} successfully → Downloads/${catName}/`,
       "success"
     );
     closeModal();
-    // Strict category move: if viewing a filtered category (e.g. Melody), re-render immediately so moved songs vanish from old category!
+    // Immediately refresh category view so added/moved songs appear/disappear without page refresh!
     if ((AppState.activeType && AppState.activeType !== "all") || (AppState.favActiveType && AppState.favActiveType !== "all")) {
       renderContent();
     }
     if (runCallback && def && onConfirmCallback) {
-      onConfirmCallback(appliedId, def);
+      onConfirmCallback(res.category, def);
     }
   };
 
@@ -7066,31 +7367,41 @@ function renderContent() {
     return;
   }
 
-  // Browsing Mode (Filtered by Section / Language) - Always starts from immutable masterSongs
-  let filtered = [...AppState.masterSongs];
+  // Browsing Mode - Single Source of Truth!
+  let isFavourites = AppState.activeSection === "favourites";
+  let isHistory = AppState.activeSection === "history";
+  let filtered;
 
-  // Language Filter
-  if (AppState.activeLanguage !== "all") {
-    if (AppState.activeLanguage === "only_friends") {
-      filtered = filtered.filter(s => s.category === "Only Friends OST");
-    } else {
-      filtered = filtered.filter(s => s.language && s.language.toLowerCase() === AppState.activeLanguage.toLowerCase());
+  // Strict Manual Category Collection View (Melody, Kuthu, Keyboard, Instrumental, Album, Other, custom)
+  // Reads directly from ManualCategoryManager.getSongsInCategory() so online/API/bootstrap songs ALWAYS appear immediately!
+  if (!isFavourites && !isHistory && AppState.activeType && AppState.activeType !== "all" && AppState.activeType !== "spotify") {
+    filtered = ManualCategoryManager.getSongsInCategory(AppState.activeType);
+    if (AppState.activeLanguage !== "all") {
+      if (AppState.activeLanguage === "only_friends") {
+        filtered = filtered.filter(s => s.category === "Only Friends OST");
+      } else {
+        filtered = filtered.filter(s => s.language && s.language.toLowerCase() === AppState.activeLanguage.toLowerCase());
+      }
     }
-  }
+  } else {
+    filtered = [...AppState.masterSongs];
 
-  // Strict Manual Category Filter: NEVER show a song in a category unless the user manually assigned it there!
-  if (AppState.activeType && AppState.activeType !== "all") {
+    // Language Filter
+    if (AppState.activeLanguage !== "all") {
+      if (AppState.activeLanguage === "only_friends") {
+        filtered = filtered.filter(s => s.category === "Only Friends OST");
+      } else {
+        filtered = filtered.filter(s => s.language && s.language.toLowerCase() === AppState.activeLanguage.toLowerCase());
+      }
+    }
+
+    // Spotify source filter when explicitly selected
     if (AppState.activeType === "spotify") {
       filtered = filtered.filter(s => s.source === "spotify");
-    } else {
-      filtered = filtered.filter(s => songMatchesFavType(s, AppState.activeType));
     }
   }
 
   // Section Filter
-  let isFavourites = AppState.activeSection === "favourites";
-  let isHistory = AppState.activeSection === "history";
-
   if (AppState.activeSection === "trending") {
     filtered = filtered.filter(s => (s.sections || []).includes("trending"));
   } else if (AppState.activeSection === "recent") {
@@ -7959,11 +8270,13 @@ function createSongCardHTML(song) {
           const titleTxt = isAssigned
             ? `Manual category: ${def.label} (Downloads/${def.folder}/) — Tap or long-press to change`
             : "Long-press song or tap to assign a manual category";
+          const showQuickRemove = isAssigned && AppState.activeType && AppState.activeType !== "all" && AppState.activeType !== "spotify";
           return `
-            <div class="card-genre-wrap">
+            <div class="card-genre-wrap" style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
               <button type="button" class="card-genre-badge card-category-picker-btn ${isAssigned ? 'is-assigned' : 'is-unassigned'}" data-id="${escapeAttr(song.id)}" title="${escapeAttr(titleTxt)}" aria-label="${escapeAttr(titleTxt)}">
                 ${escapeHTML(labelTxt)}
               </button>
+              ${showQuickRemove ? `<button type="button" class="card-genre-badge card-remove-cat-btn" data-id="${escapeAttr(song.id)}" data-cat="${escapeAttr(catId)}" title="Remove from ${escapeAttr(def.folder)}" aria-label="Remove ${escapeAttr(song.title)} from ${escapeAttr(def.folder)}" style="background:rgba(239,68,68,0.14); border-color:rgba(239,68,68,0.42); color:#fca5a5;">✕ Remove</button>` : ""}
             </div>
           `;
         })()}
@@ -8111,6 +8424,25 @@ function attachCardListeners(pool = []) {
       e.stopPropagation();
       const song = getSongById(btn.dataset.id);
       if (song) openCategoryPickerModal(song);
+    });
+  });
+
+  // 1-Tap Remove from Current Category (e.g. Remove from Melody) — immediate update + persistent removal
+  document.querySelectorAll(".card-remove-cat-btn").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const songId = btn.dataset.id;
+      const catId = btn.dataset.cat;
+      const def = ManualCategoryManager.getDefinition(catId);
+      const catName = def ? def.folder : "category";
+      const song = getSongById(songId);
+      ManualCategoryManager.removeCategory(song || songId);
+      if (ManualCategoryManager.hasCategory(songId)) {
+        showToast(`❌ Could not remove from ${catName}.`, "error");
+        return;
+      }
+      showToast(`🗑️ Removed "${song ? song.title : "Song"}" from ${catName}.`, "info");
+      renderContent();
     });
   });
 
