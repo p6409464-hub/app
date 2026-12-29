@@ -5811,6 +5811,62 @@ body {
   color: #fff;
 }
 
+.card-melody-btn {
+  cursor: pointer;
+  font-family: inherit;
+  touch-action: manipulation;
+  white-space: nowrap;
+}
+
+.card-melody-btn.is-add {
+  background: rgba(236, 72, 153, 0.16);
+  border: 1px solid rgba(244, 114, 182, 0.5);
+  color: #fbcfe8;
+}
+
+.card-melody-btn.is-add:hover,
+.card-melody-btn.is-add:focus-visible {
+  background: rgba(236, 72, 153, 0.3);
+  border-color: #f472b6;
+  color: #fff;
+}
+
+.card-melody-btn.is-added {
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.5);
+  color: #a7f3d0;
+  cursor: default;
+}
+
+.manual-cat-melody-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(236, 72, 153, 0.1);
+  border: 1px solid rgba(244, 114, 182, 0.3);
+}
+
+.manual-cat-melody-bar.is-added {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(52, 211, 153, 0.42);
+}
+
+.manual-cat-melody-status {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+
+.manual-cat-chip.already-added {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+}
+
 /* Settings, Base & Playback-Duration Usage Modal */
 .settings-dialog {
   max-width: 640px !important;

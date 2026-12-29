@@ -93,7 +93,17 @@
       for (const ex of existingSongsList) {
         if (!ex) continue;
 
-        // 1. ISRC exact match
+        const exNormTitle = this.normalizeKey(ex.title || ex.name);
+        const exNormArtist = this.normalizeKey(ex.artist || ex.singer);
+        const exNormAlbum = this.normalizeKey(ex.album || ex.movie);
+        const exVersion = this.extractVersion(ex.title, ex.album);
+
+        // Keep different versions strictly separate! (e.g. Original vs Remix vs Cover vs Live vs Instrumental)
+        if (newVersion !== exVersion) {
+          continue;
+        }
+
+        // 1. ISRC exact match (after version guard)
         if (newIsrc && ex.isrc && ex.isrc.trim().toUpperCase() === newIsrc) {
           return { isDup: true, match: ex, reason: `ISRC match (${newIsrc})` };
         }
@@ -103,33 +113,31 @@
           return { isDup: true, match: ex, reason: `Track ID match (${newSong.id})` };
         }
 
-        const exNormTitle = this.normalizeKey(ex.title || ex.name);
-        const exNormArtist = this.normalizeKey(ex.artist || ex.singer);
-        const exNormAlbum = this.normalizeKey(ex.album || ex.movie);
-        const exVersion = this.extractVersion(ex.title, ex.album);
-
-        // Keep different versions separate! (e.g. Original vs Remix vs Cover vs Live vs Instrumental)
-        if (newVersion !== exVersion) {
-          continue;
+        // 3. Cross-provider ID matches (including provider_ids map)
+        const pidKeys = ["jiosaavn_id", "spotify_id", "yt_id", "youtube_id", "itunes_id", "deezer_id", "musicbrainz_id"];
+        for (const pk of pidKeys) {
+          if (newSong[pk] && ex[pk] && String(newSong[pk]) === String(ex[pk])) {
+            return { isDup: true, match: ex, reason: `Provider ID match (${pk}: ${newSong[pk]})` };
+          }
+        }
+        if (newSong.provider_ids && ex.provider_ids) {
+          for (const [prov, pid] of Object.entries(newSong.provider_ids)) {
+            if (pid && ex.provider_ids[prov] && String(ex.provider_ids[prov]) === String(pid)) {
+              return { isDup: true, match: ex, reason: `Provider ID match (${prov}: ${pid})` };
+            }
+          }
         }
 
-        // Check provider ID match
-        if (newSong.spotify_id && ex.spotify_id && String(newSong.spotify_id) === String(ex.spotify_id)) {
-          return { isDup: true, match: ex, reason: `Spotify ID match (${newSong.spotify_id})` };
-        }
-        if (newSong.yt_id && ex.yt_id && String(newSong.yt_id) === String(ex.yt_id)) {
-          return { isDup: true, match: ex, reason: `YouTube ID match (${newSong.yt_id})` };
-        }
-
-        // Check title match + compatible artist/album + compatible duration (when both known)
+        // 4. Title match + compatible artist or non-generic album + compatible duration (when both known)
         if (newNormTitle && exNormTitle && (newNormTitle === exNormTitle)) {
           const durNew = Number(newSong.duration) || 0;
           const durEx = Number(ex.duration) || 0;
           if (durNew >= 60 && durEx >= 60 && Math.abs(durNew - durEx) > 15) {
             continue;
           }
+          const isGenericAlb = (a) => !a || a === "single" || a === "online single" || a === "independent album" || a === "unknown album" || a === "album";
           if ((newNormArtist && exNormArtist && (newNormArtist.includes(exNormArtist) || exNormArtist.includes(newNormArtist))) ||
-              (newNormAlbum && exNormAlbum && (newNormAlbum === exNormAlbum))) {
+              (!isGenericAlb(newNormAlbum) && !isGenericAlb(exNormAlbum) && newNormAlbum === exNormAlbum)) {
             return { isDup: true, match: ex, reason: `Title & Artist/Album match (${ex.title})` };
           }
         }
@@ -933,7 +941,7 @@
           duration_str: rec.duration_str || "4:00",
           language: rec.language || "Tamil",
           era: rec.era || "now",
-          type: rec.type || "melody",
+          type: rec.type || "",
           category: rec.category || `${rec.language || 'Tamil'} Songs`,
           sections: rec.sections || ["trending", (rec.language || 'tamil').toLowerCase()],
           cover_url: rec.cover_url || "static/images/only_friends_theme.svg",
