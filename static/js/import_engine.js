@@ -108,14 +108,26 @@
         const exNormAlbum = this.normalizeKey(ex.album || ex.movie);
         const exVersion = this.extractVersion(ex.title, ex.album);
 
-        // Keep different versions separate! (e.g. Original vs Remix)
+        // Keep different versions separate! (e.g. Original vs Remix vs Cover vs Live vs Instrumental)
         if (newVersion !== exVersion) {
           continue;
         }
 
-        // Check title match
+        // Check provider ID match
+        if (newSong.spotify_id && ex.spotify_id && String(newSong.spotify_id) === String(ex.spotify_id)) {
+          return { isDup: true, match: ex, reason: `Spotify ID match (${newSong.spotify_id})` };
+        }
+        if (newSong.yt_id && ex.yt_id && String(newSong.yt_id) === String(ex.yt_id)) {
+          return { isDup: true, match: ex, reason: `YouTube ID match (${newSong.yt_id})` };
+        }
+
+        // Check title match + compatible artist/album + compatible duration (when both known)
         if (newNormTitle && exNormTitle && (newNormTitle === exNormTitle)) {
-          // If artist or album also matches
+          const durNew = Number(newSong.duration) || 0;
+          const durEx = Number(ex.duration) || 0;
+          if (durNew >= 60 && durEx >= 60 && Math.abs(durNew - durEx) > 15) {
+            continue;
+          }
           if ((newNormArtist && exNormArtist && (newNormArtist.includes(exNormArtist) || exNormArtist.includes(newNormArtist))) ||
               (newNormAlbum && exNormAlbum && (newNormAlbum === exNormAlbum))) {
             return { isDup: true, match: ex, reason: `Title & Artist/Album match (${ex.title})` };

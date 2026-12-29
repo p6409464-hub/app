@@ -3588,69 +3588,362 @@ function loadCatalogue() {
   }
 }
 
-// Auto-import any song found online permanently into website catalogue
-function autoImportSongToCatalogue(song) {
-  if (!song || !song.id) return;
-  const rawTitle = song.title || song.name || "";
-  const rawArtist = song.artist || song.singer || "";
-  if (!rawTitle) return;
+// ==========================================================================
+// GLOBAL SONG IDENTIFICATION, CROSS-PROVIDER MERGE & DUPLICATE PREVENTION
+// One unified song record per recording across JioSaavn, Spotify, YouTube,
+// iTunes, Deezer, MusicBrainz & Local Audio — keeping remixes/covers/live
+// versions STRICTLY separate!
+// ==========================================================================
+const GlobalSongIdentityManager = {
+  _inFlightKeys: new Set(),
 
-  const normTitle = normalizeSearchText(rawTitle);
-  const normArtist = normalizeSearchText(rawArtist);
-  const exists = AppState.masterSongs.some(s => s.id === song.id || (normalizeSearchText(s.title || "") === normTitle && normalizeSearchText(s.artist || "") === normArtist));
-  if (exists) return;
+  extractVersion(songOrTitle, album = "") {
+    const title = (typeof songOrTitle === "object" && songOrTitle)
+      ? `${songOrTitle.version || ""} ${songOrTitle.title || songOrTitle.name || ""}`
+      : String(songOrTitle || "");
+    const alb = (typeof songOrTitle === "object" && songOrTitle)
+      ? String(songOrTitle.album || songOrTitle.movie || "")
+      : String(album || "");
+    const combined = `${title} ${alb}`.toLowerCase();
+    if (/\b(remix|dj mix|club mix|dance mix)\b/.test(combined)) return "remix";
+    if (/\b(live|concert|unplugged live|stage performance)\b/.test(combined)) return "live";
+    if (/\b(cover|tribute|rendition)\b/.test(combined)) return "cover";
+    if (/\b(acoustic|unplugged)\b/.test(combined)) return "acoustic";
+    if (/\b(lofi|lo-fi|chill mix|slowed)\b/.test(combined)) return "lofi";
+    if (/\b(reprise)\b/.test(combined)) return "reprise";
+    if (/\b(instrumental|karaoke|bgm|background score)\b/.test(combined)) return "instrumental";
+    if (/\b(mashup)\b/.test(combined)) return "mashup";
+    return "original";
+  },
 
-  const hasDirectAudio = Boolean(song.audio_url && (song.audio_url.includes("aac.saavncdn.com") || song.audio_url.includes(".mp4") || song.audio_url.includes(".mp3")));
-  const isDownloadPermitted = hasDirectAudio || (song.download_authorized !== undefined
-    ? Boolean(song.download_authorized)
-    : !(song.source === "spotify" || song.source === "youtube" || song.is_streaming_only));
+  getIsrc(song) {
+    if (!song || typeof song !== "object") return "";
+    const raw = String(song.isrc || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+    return raw.length >= 8 ? raw : "";
+  },
 
-  const prepared = prepareSongSearchMetadata({
-    ...song,
-    title: rawTitle,
-    artist: rawArtist,
-    album: song.album || song.movie || "Online Single",
-    download_authorized: isDownloadPermitted,
-    playback_status: hasDirectAudio ? "available" : (song.playback_status || (isDownloadPermitted ? "available" : "stream_only")),
-    tags: [
-      normTitle,
-      normArtist,
-      (song.album || "").toLowerCase(),
-      (song.language || "tamil").toLowerCase(),
-      song.type || "melody",
-      song.era || "now",
-      "movie",
-      "movie songs",
-      song.source || "online",
-      "imported",
-      "trending"
-    ]
-  });
+  getProvider(song) {
+    if (!song || typeof song !== "object") return "unknown";
+    if (song.source) return String(song.source).toLowerCase().trim();
+    const id = String(song.id || "").toLowerCase();
+    if (id.startsWith("saavn_")) return "jiosaavn";
+    if (id.startsWith("sp_") || id.startsWith("spotify_")) return "spotify";
+    if (id.startsWith("yt_") || id.startsWith("youtube_")) return "youtube";
+    if (id.startsWith("itunes_")) return "itunes";
+    if (id.startsWith("dz_") || id.startsWith("deezer_")) return "deezer";
+    if (id.startsWith("mb_")) return "musicbrainz";
+    if (id.startsWith("local_")) return "local";
+    return "catalogue";
+  },
 
-  AppState.masterSongs = Object.freeze([prepared, ...AppState.masterSongs]);
-  AppState.songs = [prepared, ...AppState.songs];
-  if (typeof indexSingleSong === "function") {
-    indexSingleSong(prepared);
-  }
-  if (typeof indexMovieTarget === "function") {
-    indexMovieTarget(prepared);
-  }
-
-  // Persist directly into IndexedDB (MusicDB) for true offline & permanent reload survival
-  if (typeof MusicDB !== "undefined" && typeof MusicDB.putSong === "function") {
-    MusicDB.putSong(prepared).catch(() => {});
-  }
-
-  try {
-    const rawStored = localStorage.getItem("pmh_imported_songs");
-    const stored = rawStored ? JSON.parse(rawStored) : [];
-    if (!stored.some(s => s.id === prepared.id)) {
-      stored.unshift(prepared);
-      localStorage.setItem("pmh_imported_songs", JSON.stringify(stored.slice(0, 500)));
+  extractProviderIds(song) {
+    const map = {};
+    if (!song || typeof song !== "object") return map;
+    if (song.provider_ids && typeof song.provider_ids === "object") {
+      for (const [k, v] of Object.entries(song.provider_ids)) {
+        if (k && v) map[String(k).toLowerCase()] = String(v).trim();
+      }
     }
-  } catch (_) {}
+    const prov = this.getProvider(song);
+    if (song.id && prov !== "unknown") map[prov] = String(song.id).trim();
+    if (song.jiosaavn_id) map.jiosaavn = String(song.jiosaavn_id).trim();
+    if (song.spotify_id) map.spotify = String(song.spotify_id).trim();
+    if (song.yt_id || song.youtube_id) map.youtube = String(song.yt_id || song.youtube_id).trim();
+    if (song.itunes_id) map.itunes = String(song.itunes_id).trim();
+    if (song.deezer_id) map.deezer = String(song.deezer_id).trim();
+    if (song.musicbrainz_id) map.musicbrainz = String(song.musicbrainz_id).trim();
+    return map;
+  },
 
-  return prepared;
+  _normalizeTitleForIdentity(title) {
+    return String(title || "")
+      .toLowerCase()
+      .replace(/\(from[^)]*\)/gi, " ")
+      .replace(/\[[^\]]*\]/g, " ")
+      .replace(/[^a-z0-9\u0B80-\u0BFF]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  },
+
+  _primaryArtistNorm(artist) {
+    const first = String(artist || "").split(/[,;&|/]+/)[0] || "";
+    return first
+      .toLowerCase()
+      .replace(/[^a-z0-9\u0B80-\u0BFF]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  },
+
+  getSearchDedupeKey(song) {
+    if (!song || typeof song !== "object") return "";
+    const ver = this.extractVersion(song);
+    const isrc = this.getIsrc(song);
+    if (isrc) return `isrc:${isrc}::${ver}`;
+    const t = this._normalizeTitleForIdentity(song.title || song.name);
+    const a = this._primaryArtistNorm(song.artist || song.singer);
+    return `${t}::${a}::${ver}`;
+  },
+
+  areSameRecording(songA, songB) {
+    if (!songA || !songB || typeof songA !== "object" || typeof songB !== "object") {
+      return { match: false, reason: null };
+    }
+
+    // 1. Exact same ID
+    if (songA.id && songB.id && String(songA.id) === String(songB.id)) {
+      return { match: true, reason: "id" };
+    }
+
+    // 2. HARD RULE: Never confuse remixes, covers, live, acoustic, lofi, or instrumental with the original!
+    const verA = this.extractVersion(songA);
+    const verB = this.extractVersion(songB);
+    if (verA !== verB) {
+      return { match: false, reason: "different_version" };
+    }
+
+    // 3. Same ISRC
+    const isrcA = this.getIsrc(songA);
+    const isrcB = this.getIsrc(songB);
+    if (isrcA && isrcB && isrcA === isrcB) {
+      return { match: true, reason: "isrc" };
+    }
+
+    // 4. Overlapping provider ID
+    const pidsA = this.extractProviderIds(songA);
+    const pidsB = this.extractProviderIds(songB);
+    for (const [prov, pid] of Object.entries(pidsA)) {
+      if (pid && pidsB[prov] && pidsB[prov] === pid) {
+        return { match: true, reason: `provider_id:${prov}` };
+      }
+    }
+
+    // 5. Verified metadata match: exact normalized title + artist overlap + compatible duration (when both known)
+    const tA = this._normalizeTitleForIdentity(songA.title || songA.name);
+    const tB = this._normalizeTitleForIdentity(songB.title || songB.name);
+    if (!tA || !tB || tA !== tB) return { match: false, reason: null };
+
+    const aFullA = this._normalizeTitleForIdentity(songA.artist || songA.singer);
+    const aFullB = this._normalizeTitleForIdentity(songB.artist || songB.singer);
+    const pArtA = this._primaryArtistNorm(songA.artist || songA.singer);
+    const pArtB = this._primaryArtistNorm(songB.artist || songB.singer);
+    const artistOverlap = (pArtA && pArtB && (pArtA === pArtB || aFullA.includes(pArtB) || aFullB.includes(pArtA)))
+      || (!aFullA && !aFullB);
+    if (!artistOverlap) {
+      // Allow match if exact album matches AND durations are close (handles alternate singer credits like "OST" vs "Various")
+      const alA = this._normalizeTitleForIdentity(songA.album || songA.movie);
+      const alB = this._normalizeTitleForIdentity(songB.album || songB.movie);
+      if (!alA || !alB || alA !== alB) return { match: false, reason: null };
+    }
+
+    const durA = Number(songA.duration) || 0;
+    const durB = Number(songB.duration) || 0;
+    if (durA >= 60 && durB >= 60 && Math.abs(durA - durB) > 15) {
+      return { match: false, reason: "different_duration" };
+    }
+
+    return { match: true, reason: "metadata" };
+  },
+
+  findExistingInList(song, list) {
+    if (!song || !Array.isArray(list)) return null;
+    for (let i = 0; i < list.length; i++) {
+      const existing = list[i];
+      if (!existing) continue;
+      const check = this.areSameRecording(existing, song);
+      if (check.match) return { song: existing, index: i, reason: check.reason };
+    }
+    return null;
+  },
+
+  findExistingInLibrary(song) {
+    return this.findExistingInList(song, AppState.masterSongs || []);
+  },
+
+  // Attach another provider as an authorized playback/metadata reference on ONE unified record
+  mergeSourceIntoRecord(existing, incoming) {
+    if (!existing || !incoming || typeof existing !== "object" || typeof incoming !== "object") return false;
+    const mergedPids = { ...this.extractProviderIds(existing), ...this.extractProviderIds(incoming) };
+    const existingSources = Array.isArray(existing.sources) ? [...existing.sources] : [];
+
+    // Seed primary source if missing
+    if (existingSources.length === 0) {
+      const baseProv = this.getProvider(existing);
+      existingSources.push({
+        provider: baseProv,
+        providerId: String(existing.id || ""),
+        audio_url: String(existing.audio_url || ""),
+        listening_url: String(existing.official_listening_url || existing.spotify_url || existing.youtube_url || ""),
+        download_authorized: Boolean(existing.download_authorized),
+        is_preview: Boolean(existing.is_preview)
+      });
+    }
+
+    const incProv = this.getProvider(incoming);
+    const incId = String(incoming.id || "");
+    const alreadyLinked = existingSources.some(s => s && s.provider === incProv && (s.providerId === incId || !incId));
+    let changed = false;
+
+    if (!alreadyLinked) {
+      existingSources.push({
+        provider: incProv,
+        providerId: incId,
+        audio_url: String(incoming.audio_url || ""),
+        listening_url: String(incoming.official_listening_url || incoming.spotify_url || incoming.youtube_url || ""),
+        download_authorized: Boolean(incoming.download_authorized),
+        is_preview: Boolean(incoming.is_preview),
+        addedAt: Date.now()
+      });
+      changed = true;
+    }
+
+    // Safely enrich missing metadata on mutable clone (skip if frozen)
+    if (!Object.isFrozen(existing)) {
+      existing.provider_ids = mergedPids;
+      existing.sources = existingSources;
+      if (!existing.isrc && incoming.isrc) { existing.isrc = incoming.isrc; changed = true; }
+      if ((!existing.cover_url || existing.cover_url.includes("only_friends_theme.svg")) && incoming.cover_url) {
+        existing.cover_url = incoming.cover_url;
+        changed = true;
+      }
+      // Upgrade audio_url ONLY if existing has NO direct stream and incoming has one!
+      const exHasDirect = Boolean(existing.audio_url && !existing.is_preview && !String(existing.audio_url).includes("preview"));
+      const incHasDirect = Boolean(incoming.audio_url && !incoming.is_preview && !String(incoming.audio_url).includes("preview"));
+      if (!exHasDirect && incHasDirect) {
+        existing.audio_url = incoming.audio_url;
+        existing.is_preview = false;
+        if (incoming.download_authorized) existing.download_authorized = true;
+        changed = true;
+      }
+      return changed;
+    }
+
+    // Frozen masterSongs entry: return a new enriched record object for callers that update the list
+    return {
+      __updatedCopy: {
+        ...existing,
+        provider_ids: mergedPids,
+        sources: existingSources,
+        isrc: existing.isrc || incoming.isrc || ""
+      },
+      changed
+    };
+  },
+
+  // Unified guarded add to global music library (blocks double-taps + cross-provider dupes + verifies storage!)
+  addSongToLibrary(incomingSong, options = {}) {
+    if (!incomingSong || !incomingSong.id) return { ok: false, duplicate: false, error: "invalid_song" };
+    const rawTitle = incomingSong.title || incomingSong.name || "";
+    if (!rawTitle) return { ok: false, duplicate: false, error: "missing_title" };
+
+    const lockKey = `lib:${this.getSearchDedupeKey(incomingSong) || incomingSong.id}`;
+    if (this._inFlightKeys.has(lockKey)) {
+      return { ok: false, duplicate: true, reason: "in_flight" };
+    }
+    this._inFlightKeys.add(lockKey);
+
+    try {
+      const existingHit = this.findExistingInLibrary(incomingSong);
+      if (existingHit) {
+        const mergeRes = this.mergeSourceIntoRecord(existingHit.song, incomingSong);
+        if (mergeRes && mergeRes.__updatedCopy) {
+          const nextMaster = [...AppState.masterSongs];
+          nextMaster[existingHit.index] = mergeRes.__updatedCopy;
+          AppState.masterSongs = Object.freeze(nextMaster);
+          const db = _getMusicDB();
+          if (db && typeof db.putSong === "function") {
+            db.putSong(mergeRes.__updatedCopy).catch(() => {});
+          }
+          if (options.notify) showToast("Already Added to Your Library", "warning");
+          return { ok: false, duplicate: true, reason: existingHit.reason, mergedSource: Boolean(mergeRes.changed), song: mergeRes.__updatedCopy };
+        }
+        if (mergeRes && _getMusicDB() && typeof _getMusicDB().putSong === "function") {
+          _getMusicDB().putSong(existingHit.song).catch(() => {});
+        }
+        if (options.notify) showToast("Already Added to Your Library", "warning");
+        return { ok: false, duplicate: true, reason: existingHit.reason, mergedSource: Boolean(mergeRes), song: existingHit.song };
+      }
+
+      const rawArtist = incomingSong.artist || incomingSong.singer || "";
+      const hasDirectAudio = Boolean(incomingSong.audio_url && (incomingSong.audio_url.includes("aac.saavncdn.com") || incomingSong.audio_url.includes(".mp4") || incomingSong.audio_url.includes(".mp3")));
+      const isDownloadPermitted = hasDirectAudio || (incomingSong.download_authorized !== undefined
+        ? Boolean(incomingSong.download_authorized)
+        : !(incomingSong.source === "spotify" || incomingSong.source === "youtube" || incomingSong.is_streaming_only));
+      const prov = this.getProvider(incomingSong);
+      const pids = this.extractProviderIds(incomingSong);
+      const version = this.extractVersion(incomingSong);
+
+      const prepared = prepareSongSearchMetadata({
+        ...incomingSong,
+        title: rawTitle,
+        artist: rawArtist,
+        album: incomingSong.album || incomingSong.movie || "Online Single",
+        version,
+        provider_ids: pids,
+        sources: [{
+          provider: prov,
+          providerId: String(incomingSong.id),
+          audio_url: String(incomingSong.audio_url || ""),
+          listening_url: String(incomingSong.official_listening_url || incomingSong.spotify_url || incomingSong.youtube_url || ""),
+          download_authorized: isDownloadPermitted,
+          is_preview: Boolean(incomingSong.is_preview)
+        }],
+        download_authorized: isDownloadPermitted,
+        playback_status: hasDirectAudio ? "available" : (incomingSong.playback_status || (isDownloadPermitted ? "available" : "stream_only")),
+        tags: [
+          normalizeSearchText(rawTitle),
+          normalizeSearchText(rawArtist),
+          (incomingSong.album || "").toLowerCase(),
+          (incomingSong.language || "tamil").toLowerCase(),
+          incomingSong.era || "now",
+          prov
+        ]
+      });
+
+      // Verify localStorage persistence BEFORE confirming success!
+      let persistedOk = true;
+      try {
+        if (typeof localStorage !== "undefined") {
+          const rawStored = localStorage.getItem("pmh_imported_songs");
+          const stored = rawStored ? JSON.parse(rawStored) : [];
+          if (!this.findExistingInList(prepared, stored)) {
+            stored.unshift(prepared);
+            const serialized = JSON.stringify(stored.slice(0, 500));
+            localStorage.setItem("pmh_imported_songs", serialized);
+            persistedOk = localStorage.getItem("pmh_imported_songs") === serialized;
+          }
+        }
+      } catch (err) {
+        persistedOk = false;
+        console.error("[GlobalSongIdentityManager] Unable to save song:", err);
+      }
+
+      if (!persistedOk) {
+        if (options.notify) showToast("Unable to Save", "error");
+        return { ok: false, duplicate: false, error: "storage_write_failed" };
+      }
+
+      AppState.masterSongs = Object.freeze([prepared, ...AppState.masterSongs]);
+      AppState.songs = [prepared, ...AppState.songs];
+      if (typeof indexSingleSong === "function") indexSingleSong(prepared);
+      if (typeof indexMovieTarget === "function") indexMovieTarget(prepared);
+
+      const db = _getMusicDB();
+      if (db && typeof db.putSong === "function") {
+        db.putSong(prepared).catch(() => {});
+      }
+
+      if (options.notify) showToast("Added successfully", "success");
+      return { ok: true, duplicate: false, song: prepared };
+    } finally {
+      this._inFlightKeys.delete(lockKey);
+    }
+  }
+};
+
+// Auto-import any song found online permanently into unified global music library
+function autoImportSongToCatalogue(song) {
+  const res = GlobalSongIdentityManager.addSongToLibrary(song, { notify: false });
+  return res.ok ? res.song : (res.song || undefined);
 }
 
 // ==========================================================================
@@ -4279,50 +4572,31 @@ async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
 
     if (requestId !== AppState.searchRequestId) return;
 
-    // Merge and deduplicate results across all connected providers
+    // Merge and deduplicate results across all connected providers using GlobalSongIdentityManager
+    // (preserves version separation: Original vs Remix vs Cover vs Live stay STRICTLY separate!)
     const combinedOnline = [];
-    const seenOnline = new Set();
+    const seenOnline = new Map(); // dedupeKey -> song object
 
-    // 1. Prefer live JioSaavn full-length 320kbps tracks first
-    for (const s of liveJioSongs) {
-      const key = cleanCoreTitle(s.title) + "_" + normalizeSearchText(s.artist);
-      if (!seenOnline.has(key)) {
-        seenOnline.add(key);
-        combinedOnline.push(s);
-      }
-    }
-
-    // 2. Add iTunes / Spotify tracks
-    for (const s of itunesSongs) {
-      const key = cleanCoreTitle(s.title) + "_" + normalizeSearchText(s.artist);
-      if (!seenOnline.has(key)) {
-        seenOnline.add(key);
-        combinedOnline.push(s);
-      } else {
-        const existing = combinedOnline.find(x => cleanCoreTitle(x.title) + "_" + normalizeSearchText(x.artist) === key);
-        if (existing && !existing.audio_url && s.audio_url) {
-          existing.audio_url = s.audio_url;
+    const addOrMergeOnline = (list) => {
+      for (const s of list) {
+        if (!s) continue;
+        const key = GlobalSongIdentityManager.getSearchDedupeKey(s);
+        if (!key) continue;
+        const existing = seenOnline.get(key);
+        if (!existing) {
+          seenOnline.set(key, s);
+          combinedOnline.push(s);
+        } else {
+          GlobalSongIdentityManager.mergeSourceIntoRecord(existing, s);
         }
       }
-    }
+    };
 
-    // 3. Add Deezer tracks
-    for (const s of deezerSongs) {
-      const key = cleanCoreTitle(s.title) + "_" + normalizeSearchText(s.artist);
-      if (!seenOnline.has(key)) {
-        seenOnline.add(key);
-        combinedOnline.push(s);
-      }
-    }
-
-    // 4. Add MusicBrainz tracks
-    for (const s of mbSongs) {
-      const key = cleanCoreTitle(s.title) + "_" + normalizeSearchText(s.artist);
-      if (!seenOnline.has(key)) {
-        seenOnline.add(key);
-        combinedOnline.push(s);
-      }
-    }
+    // 1. Prefer live JioSaavn full-length streams first, then merge alternate provider references
+    addOrMergeOnline(liveJioSongs);
+    addOrMergeOnline(itunesSongs);
+    addOrMergeOnline(deezerSongs);
+    addOrMergeOnline(mbSongs);
 
     // Filter out unauthentic or unrelated online tracks (only genuinely matching songs across original query & direct transliteration variants)
     const apiVariants = [query, ...getSearchQueryVariants(query).slice(1, 5)];
@@ -4383,18 +4657,21 @@ async function fetchSpotifySearchResults(query, requestId, isParallel = false) {
       if (isParallel) {
         // AppState.jioResults ALREADY contains the authentic local matches!
         // The #1 local match must NEVER be displaced or re-sorted down by online results!
-        const seenCombined = new Set();
+        const seenCombined = new Map();
         for (const s of AppState.jioResults) {
-          const key = cleanCoreTitle(s.title) + "_" + normalizeSearchText(s.artist);
-          seenCombined.add(key);
+          const key = GlobalSongIdentityManager.getSearchDedupeKey(s);
+          if (key) seenCombined.set(key, s);
         }
 
         const newOnlineTracks = [];
         for (const s of filteredOnline) {
-          const key = cleanCoreTitle(s.title) + "_" + normalizeSearchText(s.artist);
-          if (!seenCombined.has(key)) {
-            seenCombined.add(key);
+          const key = GlobalSongIdentityManager.getSearchDedupeKey(s);
+          const existingLocal = key ? seenCombined.get(key) : null;
+          if (!existingLocal) {
+            if (key) seenCombined.set(key, s);
             newOnlineTracks.push(s);
+          } else {
+            GlobalSongIdentityManager.mergeSourceIntoRecord(existingLocal, s);
           }
         }
 
@@ -5689,7 +5966,7 @@ const ManualCategoryManager = {
     return this.getCategory(songOrId) !== null;
   },
 
-  // Check if a song is ALREADY inside targetCatId (by stable ID OR title+artist+album fingerprint)
+  // Check if the same recording is ALREADY inside targetCatId (ISRC, provider IDs, ID, or metadata + strict version separation!)
   findDuplicateInCategory(songOrId, catId) {
     this._load();
     const targetCat = this._normalizeCatId(catId);
@@ -5698,17 +5975,17 @@ const ManualCategoryManager = {
     const incomingSong = (typeof songOrId === "object")
       ? songOrId
       : (this._songSnapshots[incomingId] || (AppState.masterSongs || []).find(s => String(s.id) === incomingId) || null);
-    const incomingFp = _getSongStableFingerprint(incomingSong);
 
     for (const [existingId, existingCat] of Object.entries(this._assignments)) {
       if (this._normalizeCatId(existingCat) !== targetCat) continue;
       if (incomingId && existingId === incomingId) {
         return { existingId, reason: "id" };
       }
-      if (incomingFp) {
+      if (incomingSong && typeof GlobalSongIdentityManager !== "undefined") {
         const existingObj = this._songSnapshots[existingId] || (AppState.masterSongs || []).find(s => String(s.id) === existingId);
-        if (existingObj && _getSongStableFingerprint(existingObj) === incomingFp) {
-          return { existingId, reason: "metadata" };
+        if (existingObj) {
+          const chk = GlobalSongIdentityManager.areSameRecording(existingObj, incomingSong);
+          if (chk.match) return { existingId, reason: chk.reason };
         }
       }
     }
@@ -6329,14 +6606,32 @@ const PlaylistManager = {
     const sid = String(song.id);
     if (!Array.isArray(pl.songIds)) pl.songIds = [];
     if (!pl.songsSnapshot) pl.songsSnapshot = {};
-    if (!pl.songIds.includes(sid)) pl.songIds.push(sid);
+
+    // Global cross-provider duplicate check inside playlist (keeps Remix/Live/Cover separate!)
+    const existingSongs = pl.songIds.map(id => pl.songsSnapshot[id] || (AppState.masterSongs || []).find(s => String(s.id) === String(id)) || { id });
+    if (typeof GlobalSongIdentityManager !== "undefined") {
+      const dup = GlobalSongIdentityManager.findExistingInList(song, existingSongs);
+      if (dup) {
+        GlobalSongIdentityManager.mergeSourceIntoRecord(dup.song, song);
+        this._save();
+        if (typeof showToast === "function") showToast("Already Added to Your Library", "warning");
+        return false;
+      }
+    } else if (pl.songIds.includes(sid)) {
+      return false;
+    }
+
+    pl.songIds.push(sid);
     pl.songsSnapshot[sid] = {
       id: sid,
       title: song.title || "Song",
       artist: song.artist || "",
       album: song.album || "",
       cover_url: song.cover_url || "",
-      audio_url: song.audio_url || ""
+      audio_url: song.audio_url || "",
+      isrc: song.isrc || "",
+      version: (typeof GlobalSongIdentityManager !== "undefined") ? GlobalSongIdentityManager.extractVersion(song) : "original",
+      source: song.source || ""
     };
     this._save();
     return true;
@@ -6673,7 +6968,10 @@ function openCategoryPickerModal(song, options = {}) {
     const catName = def ? def.folder : String(catId);
 
     if (res.duplicate) {
-      showToast(`ℹ️ This song is already in ${catName}`, "warning");
+      showToast(
+        catName === "Melody" ? "Already Added to Melody" : `Already Added to ${catName}`,
+        "warning"
+      );
       closeModal();
       if (runCallback && def && onConfirmCallback) {
         onConfirmCallback(catId, def);
@@ -6682,7 +6980,7 @@ function openCategoryPickerModal(song, options = {}) {
     }
 
     if (!res.ok) {
-      showToast(`❌ Could not save "${song.title}" to ${catName}. Storage write failed.`, "error");
+      showToast("Unable to Save", "error");
       return;
     }
 
@@ -10324,8 +10622,19 @@ function toggleFavourite(songId) {
   const idx = AppState.favourites.indexOf(songId);
 
   if (idx === -1) {
+    // Global cross-provider duplicate check in Favourites (keeps remixes/covers/live separate!)
+    if (song && typeof GlobalSongIdentityManager !== "undefined") {
+      const existingFavSongs = AppState.favourites
+        .map(fid => AppState.masterSongs.find(s => String(s.id) === String(fid)) || { id: fid })
+        .filter(Boolean);
+      const dupFav = GlobalSongIdentityManager.findExistingInList(song, existingFavSongs);
+      if (dupFav) {
+        showToast("Already Added to Your Library", "warning");
+        return;
+      }
+    }
     AppState.favourites.push(songId);
-    showToast(`❤️ Added "${title}" to Favourites`);
+    showToast(`❤️ Added successfully — "${title}"`, "success");
   } else {
     AppState.favourites.splice(idx, 1);
     showToast(`Removed "${title}" from Favourites`);
@@ -11785,30 +12094,29 @@ function mergeImportedSongs(newSongsList, persistToDB = false) {
   if (!Array.isArray(newSongsList) || newSongsList.length === 0) return 0;
 
   const currentMaster = Array.from(AppState.masterSongs || []);
-  const seenIds = new Set(currentMaster.map(s => String(s.id)));
-  const seenKeys = new Set(currentMaster.map(s => `${normalizeSearchText(s.title || s.name)}::${normalizeSearchText(s.artist || s.singer)}`));
   const toAdd = [];
 
   for (const s of newSongsList) {
     if (!s || !s.id || !(s.title || s.name)) continue;
+
+    // Cross-provider duplicate prevention + version separation via GlobalSongIdentityManager!
+    const dupHit = GlobalSongIdentityManager.findExistingInList(s, currentMaster) ||
+                   GlobalSongIdentityManager.findExistingInList(s, toAdd);
+    if (dupHit) {
+      GlobalSongIdentityManager.mergeSourceIntoRecord(dupHit.song, s);
+      continue;
+    }
+
     const title = s.title || s.name || "";
-    const artist = s.artist || s.singer || "";
-    const normTitle = normalizeSearchText(title);
-    const normArtist = normalizeSearchText(artist);
-    const trackKey = `${normTitle}::${normArtist}`;
-
-    if (seenIds.has(String(s.id)) || seenKeys.has(trackKey)) continue;
-
-    seenIds.add(String(s.id));
-    seenKeys.add(trackKey);
-
     let cover = s.cover_url || "static/images/only_friends_theme.svg";
     if (cover.startsWith("/")) cover = cover.substring(1);
 
     const prepared = prepareSongSearchMetadata({
       ...s,
-      title: title,
+      title,
       album: s.album || s.movie || "",
+      version: GlobalSongIdentityManager.extractVersion(s),
+      provider_ids: GlobalSongIdentityManager.extractProviderIds(s),
       cover_url: cover,
       download_authorized: s.download_authorized !== false && s.source !== "spotify" && s.source !== "youtube"
     });
@@ -12531,6 +12839,7 @@ if (typeof window !== "undefined") {
   window.GENRE_DEFINITIONS = GENRE_DEFINITIONS;
   window.analyzeSongGenre = analyzeSongGenre;
   window.ManualCategoryManager = ManualCategoryManager;
+  window.GlobalSongIdentityManager = GlobalSongIdentityManager;
   window.SettingsManager = SettingsManager;
   window.UsageTracker = UsageTracker;
   window.PlaylistManager = PlaylistManager;
