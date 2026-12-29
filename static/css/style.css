@@ -6165,6 +6165,12 @@ body {
     content-visibility: auto;
     contain-intrinsic-size: 240px;
   }
+  .song-card {
+    contain: layout style paint;
+  }
+  .card-thumb-img {
+    transition: none !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

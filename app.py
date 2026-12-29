@@ -7,6 +7,8 @@ import base64
 import urllib.parse
 import shutil
 import socket
+import sqlite3
+import time
 import threading
 import subprocess
 from flask import Flask, render_template, request, jsonify, send_file, Response, redirect
@@ -24,10 +26,15 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AUDIO_DIR = os.path.join(BASE_DIR, "static", "audio")
 IMAGES_DIR = os.path.join(BASE_DIR, "static", "images")
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+DATA_DIR = os.path.join(BASE_DIR, "data")
+MELODY_DB_PATH = os.path.join(DATA_DIR, "pranesh_music.db")
 
 os.makedirs(AUDIO_DIR, exist_ok=True)
 os.makedirs(IMAGES_DIR, exist_ok=True)
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+os.makedirs(DATA_DIR, exist_ok=True)
+
+_melody_db_lock = threading.Lock()
 
 app = Flask(__name__)
 
@@ -1281,6 +1288,395 @@ def inspect_source():
         })
 
     return jsonify(inspection_results)
+
+
+# ==========================================================================
+# PERSISTENT SQLITE MELODY STORE WITH ATOMIC TRANSACTIONS & UNIQUE CONSTRAINTS
+# Guarantees: ONE SONG = ONE MELODY ENTRY across ALL providers & concurrent requests!
+# ==========================================================================
+
+def _melody_connect():
+    conn = sqlite3.connect(MELODY_DB_PATH, timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _init_melody_db():
+    with _melody_db_lock:
+        conn = _melody_connect()
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS melody_songs (
+                    song_id TEXT PRIMARY KEY,
+                    canonical_key TEXT NOT NULL UNIQUE,
+                    isrc TEXT DEFAULT '',
+                    version TEXT NOT NULL DEFAULT 'original',
+                    norm_title TEXT DEFAULT '',
+                    primary_artist TEXT DEFAULT '',
+                    full_artist TEXT DEFAULT '',
+                    norm_album TEXT DEFAULT '',
+                    duration INTEGER DEFAULT 0,
+                    provider TEXT DEFAULT '',
+                    title TEXT NOT NULL,
+                    artist TEXT DEFAULT '',
+                    album TEXT DEFAULT '',
+                    snapshot_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS melody_provider_ids (
+                    provider TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    version TEXT NOT NULL DEFAULT 'original',
+                    song_id TEXT NOT NULL,
+                    PRIMARY KEY (provider, provider_id, version),
+                    FOREIGN KEY (song_id) REFERENCES melody_songs(song_id) ON DELETE CASCADE
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_melody_isrc_ver ON melody_songs(isrc, version)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_melody_title_ver ON melody_songs(norm_title, version)")
+        finally:
+            conn.close()
+
+
+def _extract_version_py(title="", album="", explicit_ver=""):
+    combined = f"{explicit_ver or ''} {title or ''} {album or ''}".lower()
+    if re.search(r"\b(remix|dj mix|club mix|dance mix)\b", combined):
+        return "remix"
+    if re.search(r"\b(live|concert|unplugged live|stage performance)\b", combined):
+        return "live"
+    if re.search(r"\b(cover|tribute|rendition)\b", combined):
+        return "cover"
+    if re.search(r"\b(acoustic|unplugged)\b", combined):
+        return "acoustic"
+    if re.search(r"\b(lofi|lo-fi|chill mix|slowed)\b", combined):
+        return "lofi"
+    if re.search(r"\b(reprise)\b", combined):
+        return "reprise"
+    if re.search(r"\b(instrumental|karaoke|bgm|background score)\b", combined):
+        return "instrumental"
+    if re.search(r"\b(mashup)\b", combined):
+        return "mashup"
+    return "original"
+
+
+def _norm_title_py(title):
+    s = html.unescape(str(title or "")).lower()
+    s = re.sub(r"\(from[^)]*\)", " ", s, flags=re.I)
+    s = re.sub(r"-\s*from\b.*$", " ", s, flags=re.I)
+    s = re.sub(r"\(\s*(?:original\s+motion\s+picture\s+soundtrack|motion\s+picture\s+soundtrack|soundtrack|ost|official\s+(?:music\s+)?video|official\s+audio|official\s+lyrical(?:\s+video)?|lyric(?:al)?\s+video|lyrical|full\s+(?:song|video|audio)|video\s+song|audio\s+song|audio|film\s+version|movie\s+version|tamil|hindi|telugu|malayalam|kannada)\s*\)", " ", s, flags=re.I)
+    s = re.sub(r"\(\s*(?:feat\.?|ft\.?|featuring)\s+[^)]*\)", " ", s, flags=re.I)
+    s = re.sub(r"\b(?:feat\.?|ft\.?|featuring)\s+[^|\-()]+", " ", s, flags=re.I)
+    s = re.sub(r"\[[^\]]*\]", " ", s)
+    s = re.sub(r"-\s*(?:single|ep|official\s+(?:music\s+)?video|official\s+audio|lyric(?:al)?\s+video)\s*$", " ", s, flags=re.I)
+    s = re.sub(r"\|.*$", " ", s)
+    s = re.sub(r"[^a-z0-9\u0B80-\u0BFF]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _norm_album_py(album):
+    s = html.unescape(str(album or "")).lower()
+    s = re.sub(r"\(\s*(?:original\s+motion\s+picture\s+soundtrack|motion\s+picture\s+soundtrack|soundtrack|ost|deluxe|edition|single|ep|remastered)\s*\)", " ", s, flags=re.I)
+    s = re.sub(r"\[[^\]]*\]", " ", s)
+    s = re.sub(r"-\s*(?:single|ep|ost|original\s+motion\s+picture\s+soundtrack)\s*$", " ", s, flags=re.I)
+    s = re.sub(r"[^a-z0-9\u0B80-\u0BFF]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if s in ("", "single", "online single", "unknown", "unknown album", "independent album", "album"):
+        return ""
+    return s
+
+
+def _norm_artist_parts_py(artist):
+    clean = html.unescape(str(artist or ""))
+    clean = re.sub(r"\s*-\s*topic\b", "", clean, flags=re.I)
+    clean = re.sub(r"\b(?:vevo|official)\b", "", clean, flags=re.I)
+    first = re.split(r"[,;&|/]|\b(?:feat\.?|ft\.?|featuring)\b", clean, flags=re.I)[0] if clean else ""
+    primary = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\u0B80-\u0BFF]+", " ", first.lower())).strip()
+    full = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\u0B80-\u0BFF]+", " ", clean.lower())).strip()
+    return primary, full
+
+
+def _parse_duration_py(song):
+    try:
+        raw = float(song.get("duration") or 0)
+        if raw > 0:
+            return int(round(raw))
+    except Exception:
+        pass
+    dstr = str(song.get("duration_str") or "").strip()
+    if ":" in dstr:
+        try:
+            parts = [int(p) for p in dstr.split(":")]
+            if len(parts) == 2:
+                return parts[0] * 60 + parts[1]
+            if len(parts) == 3:
+                return parts[0] * 3600 + parts[1] * 60 + parts[2]
+        except Exception:
+            pass
+    return 0
+
+
+def _extract_provider_ids_py(song):
+    pids = {}
+    raw_map = song.get("provider_ids")
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            if k and v:
+                pids[str(k).lower().strip()] = str(v).strip()
+    prov = str(song.get("source") or "").lower().strip()
+    sid = str(song.get("id") or "").strip()
+    if not prov:
+        lid = sid.lower()
+        if lid.startswith("saavn_"):
+            prov = "jiosaavn"
+        elif lid.startswith(("sp_", "spotify_")):
+            prov = "spotify"
+        elif lid.startswith(("yt_", "youtube_")):
+            prov = "youtube"
+        elif lid.startswith("itunes_"):
+            prov = "itunes"
+        elif lid.startswith(("dz_", "deezer_")):
+            prov = "deezer"
+        elif lid.startswith("mb_"):
+            prov = "musicbrainz"
+        elif lid.startswith("local_"):
+            prov = "local"
+        else:
+            prov = "catalogue"
+    if sid and prov:
+        pids[prov] = sid
+    for key, p_name in (
+        ("jiosaavn_id", "jiosaavn"),
+        ("spotify_id", "spotify"),
+        ("yt_id", "youtube"),
+        ("youtube_id", "youtube"),
+        ("itunes_id", "itunes"),
+        ("deezer_id", "deezer"),
+        ("musicbrainz_id", "musicbrainz"),
+    ):
+        val = song.get(key)
+        if val:
+            pids[p_name] = str(val).strip()
+    return prov, pids
+
+
+def _isrc_clean_py(song):
+    raw = re.sub(r"[^A-Z0-9]", "", str(song.get("isrc") or "").strip().upper())
+    return raw if len(raw) >= 8 else ""
+
+
+def _find_melody_duplicate_conn(conn, song):
+    sid = str(song.get("id") or "").strip()
+    if not sid:
+        return None, None
+    title = str(song.get("title") or song.get("name") or "")
+    artist = str(song.get("artist") or song.get("singer") or "")
+    album = str(song.get("album") or song.get("movie") or "")
+    ver = _extract_version_py(title, album, song.get("version") or "")
+    isrc = _isrc_clean_py(song)
+    prov, pids = _extract_provider_ids_py(song)
+    norm_t = _norm_title_py(title)
+    p_art, f_art = _norm_artist_parts_py(artist)
+    norm_alb = _norm_album_py(album)
+    dur = _parse_duration_py(song)
+
+    # 1. Exact song_id match
+    row = conn.execute("SELECT song_id FROM melody_songs WHERE song_id = ?", (sid,)).fetchone()
+    if row:
+        return row["song_id"], "id"
+
+    # 2. Exact ISRC + version match
+    if isrc:
+        row = conn.execute(
+            "SELECT song_id FROM melody_songs WHERE isrc = ? AND version = ?",
+            (isrc, ver)
+        ).fetchone()
+        if row:
+            return row["song_id"], "isrc"
+
+    # 3. Overlapping provider ID + version match
+    for p_name, pid in pids.items():
+        if not pid:
+            continue
+        row = conn.execute(
+            "SELECT song_id FROM melody_provider_ids WHERE provider = ? AND provider_id = ? AND version = ?",
+            (p_name, pid, ver)
+        ).fetchone()
+        if row:
+            return row["song_id"], f"provider_id:{p_name}"
+
+    # 4. Verified metadata match (same normalized title + version + artist/album overlap + compatible duration)
+    if norm_t:
+        rows = conn.execute(
+            "SELECT song_id, primary_artist, full_artist, norm_album, duration FROM melody_songs WHERE norm_title = ? AND version = ?",
+            (norm_t, ver)
+        ).fetchall()
+        for r in rows:
+            ex_p = r["primary_artist"] or ""
+            ex_f = r["full_artist"] or ""
+            ex_alb = r["norm_album"] or ""
+            ex_dur = int(r["duration"] or 0)
+            artist_ok = (p_art and ex_p and (p_art == ex_p or f_art.find(ex_p) != -1 or ex_f.find(p_art) != -1)) or (not f_art and not ex_f)
+            if not artist_ok:
+                if not (norm_alb and ex_alb and norm_alb == ex_alb):
+                    continue
+            if dur >= 60 and ex_dur >= 60 and abs(dur - ex_dur) > 15:
+                continue
+            return r["song_id"], "metadata"
+
+    return None, None
+
+
+_init_melody_db()
+
+
+@app.route("/api/melody", methods=["GET"])
+def get_melody_songs_api():
+    with _melody_db_lock:
+        conn = _melody_connect()
+        try:
+            rows = conn.execute("SELECT snapshot_json, created_at FROM melody_songs ORDER BY created_at ASC").fetchall()
+            songs = []
+            for r in rows:
+                try:
+                    songs.append(json.loads(r["snapshot_json"]))
+                except Exception:
+                    continue
+            return jsonify({"ok": True, "count": len(songs), "songs": songs})
+        finally:
+            conn.close()
+
+
+@app.route("/api/melody", methods=["POST"])
+def add_melody_song_api():
+    payload = request.get_json(silent=True) or {}
+    song = payload.get("song") if isinstance(payload.get("song"), dict) else payload
+    if not isinstance(song, dict) or not str(song.get("id") or "").strip():
+        return jsonify({"ok": False, "duplicate": False, "error": "Invalid song payload"}), 400
+    title = str(song.get("title") or song.get("name") or "").strip()
+    if not title:
+        return jsonify({"ok": False, "duplicate": False, "error": "Missing song title"}), 400
+
+    sid = str(song.get("id")).strip()
+    artist = str(song.get("artist") or song.get("singer") or "").strip()
+    album = str(song.get("album") or song.get("movie") or "").strip()
+    ver = _extract_version_py(title, album, song.get("version") or "")
+    isrc = _isrc_clean_py(song)
+    prov, pids = _extract_provider_ids_py(song)
+    norm_t = _norm_title_py(title)
+    p_art, f_art = _norm_artist_parts_py(artist)
+    norm_alb = _norm_album_py(album)
+    dur = _parse_duration_py(song)
+    canonical_key = f"isrc:{isrc}::{ver}" if isrc else f"{norm_t}::{p_art or norm_alb}::{ver}"
+    if canonical_key.startswith("::"):
+        canonical_key = f"id:{sid}::{ver}"
+
+    snapshot = dict(song)
+    snapshot["id"] = sid
+    snapshot["title"] = title
+    snapshot["artist"] = artist
+    snapshot["album"] = album
+    snapshot["isrc"] = isrc
+    snapshot["version"] = ver
+    snapshot["source"] = prov
+    snapshot["provider_ids"] = pids
+    snapshot["duration"] = dur
+
+    with _melody_db_lock:
+        conn = _melody_connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_id, reason = _find_melody_duplicate_conn(conn, snapshot)
+            if existing_id:
+                conn.execute("ROLLBACK")
+                return jsonify({
+                    "ok": False,
+                    "duplicate": True,
+                    "existingId": existing_id,
+                    "reason": reason,
+                    "message": "Already Added to Melody"
+                }), 200
+
+            try:
+                conn.execute("""
+                    INSERT INTO melody_songs (
+                        song_id, canonical_key, isrc, version, norm_title,
+                        primary_artist, full_artist, norm_album, duration,
+                        provider, title, artist, album, snapshot_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    sid, canonical_key, isrc, ver, norm_t,
+                    p_art, f_art, norm_alb, dur,
+                    prov, title, artist, album, json.dumps(snapshot, ensure_ascii=False), time.time()
+                ))
+                for p_name, pid in pids.items():
+                    if pid:
+                        conn.execute("""
+                            INSERT INTO melody_provider_ids (provider, provider_id, version, song_id)
+                            VALUES (?, ?, ?, ?)
+                        """, (p_name, pid, ver, sid))
+                conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                conn.execute("ROLLBACK")
+                ex_row = conn.execute(
+                    "SELECT song_id FROM melody_songs WHERE song_id = ? OR canonical_key = ?",
+                    (sid, canonical_key)
+                ).fetchone()
+                return jsonify({
+                    "ok": False,
+                    "duplicate": True,
+                    "existingId": ex_row["song_id"] if ex_row else sid,
+                    "reason": "unique_constraint",
+                    "message": "Already Added to Melody"
+                }), 200
+
+            return jsonify({
+                "ok": True,
+                "duplicate": False,
+                "song": snapshot,
+                "message": "Added to Melody Successfully"
+            }), 201
+        except Exception as e:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            return jsonify({"ok": False, "duplicate": False, "error": str(e)}), 500
+        finally:
+            conn.close()
+
+
+@app.route("/api/melody/<path:song_id>", methods=["DELETE"])
+def delete_melody_song_api(song_id):
+    sid = str(song_id or "").strip()
+    if not sid:
+        return jsonify({"ok": False, "error": "Invalid song_id"}), 400
+    with _melody_db_lock:
+        conn = _melody_connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute("DELETE FROM melody_songs WHERE song_id = ?", (sid,))
+            deleted = cur.rowcount > 0
+            if not deleted:
+                # Try matching via provider_id reference
+                row = conn.execute("SELECT song_id FROM melody_provider_ids WHERE provider_id = ? LIMIT 1", (sid,)).fetchone()
+                if row:
+                    cur = conn.execute("DELETE FROM melody_songs WHERE song_id = ?", (row["song_id"],))
+                    deleted = cur.rowcount > 0
+            conn.execute("COMMIT")
+            return jsonify({"ok": True, "deleted": deleted, "song_id": sid})
+        except Exception as e:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            return jsonify({"ok": False, "error": str(e)}), 500
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

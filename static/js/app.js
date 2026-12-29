@@ -369,6 +369,9 @@ function initializeApp() {
   if (typeof ManualCategoryManager !== "undefined" && typeof ManualCategoryManager.hydrateFromIndexedDB === "function") {
     ManualCategoryManager.hydrateFromIndexedDB();
   }
+  if (typeof ManualCategoryManager !== "undefined" && typeof ManualCategoryManager.syncFromBackend === "function") {
+    ManualCategoryManager.syncFromBackend();
+  }
   updateDownloadQualityUI();
   refreshCategoryFilterDropdowns();
   if (typeof DownloadSyncManager !== "undefined" && typeof DownloadSyncManager.init === "function") {
@@ -5868,20 +5871,156 @@ function _getMusicDB() {
   return null;
 }
 
+let _cachedMasterRef = null;
+let _cachedMasterMap = new Map();
+function getMasterSongMap() {
+  const list = (typeof AppState !== "undefined" && Array.isArray(AppState.masterSongs)) ? AppState.masterSongs : [];
+  if (list !== _cachedMasterRef) {
+    _cachedMasterRef = list;
+    const m = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (s && s.id) m.set(String(s.id), s);
+    }
+    _cachedMasterMap = m;
+  }
+  return _cachedMasterMap;
+}
+
 const ManualCategoryManager = {
   _assignments: null,
   _songSnapshots: null,
   _customCategories: null,
   _inFlightKeys: new Set(),
+  _idIndex: null,
+  _isrcIndex: null,
+  _pidIndex: null,
+  _titleVerIndex: null,
+  _indexDirty: true,
+  _indexMasterRef: null,
+  _backendSynced: false,
+
+  _invalidateIndex() {
+    this._indexDirty = true;
+  },
+
+  _canUseMelodyBackend() {
+    if (typeof window === "undefined" || !window.location) return false;
+    const host = String(window.location.hostname || "").toLowerCase();
+    // Skip backend API calls on static GitHub Pages hosts to avoid wasted mobile requests
+    if (!host || host.endsWith(".github.io")) return false;
+    return typeof fetch === "function";
+  },
+
+  _syncMelodyAddBackend(songObj) {
+    if (!this._canUseMelodyBackend() || !songObj || !songObj.id) return;
+    fetch("/api/melody", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ song: _buildSongSnapshot(songObj) || songObj })
+    }).catch(() => {});
+  },
+
+  _syncMelodyDeleteBackend(songId) {
+    if (!this._canUseMelodyBackend() || !songId) return;
+    fetch(`/api/melody/${encodeURIComponent(String(songId))}`, {
+      method: "DELETE"
+    }).catch(() => {});
+  },
+
+  async syncFromBackend() {
+    if (this._backendSynced || !this._canUseMelodyBackend()) return false;
+    this._backendSynced = true;
+    try {
+      const res = await fetch("/api/melody");
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (!data || !Array.isArray(data.songs)) return false;
+      this._load();
+      let changed = false;
+      for (const s of data.songs) {
+        if (!s || !s.id) continue;
+        if (!this.findDuplicateInCategory(s, "melody")) {
+          this._assignments[String(s.id)] = "melody";
+          const snap = _buildSongSnapshot(s);
+          if (snap) this._songSnapshots[String(s.id)] = snap;
+          this._invalidateIndex();
+          changed = true;
+        }
+      }
+      if (changed) {
+        this._saveAssignments();
+        this._saveSnapshots();
+        if (AppState.activeType === "melody") renderContent();
+      }
+      return changed;
+    } catch (_) {
+      return false;
+    }
+  },
+
+  // O(1) Identity Index — eliminates O(M * 7200) scans on mobile song card rendering!
+  _ensureIndex() {
+    this._load();
+    const curMasterRef = (typeof AppState !== "undefined") ? AppState.masterSongs : null;
+    if (!this._indexDirty && this._indexMasterRef === curMasterRef && this._idIndex) {
+      return;
+    }
+    const idIdx = new Map();
+    const isrcIdx = new Map();
+    const pidIdx = new Map();
+    const tvIdx = new Map();
+    const gsim = (typeof GlobalSongIdentityManager !== "undefined") ? GlobalSongIdentityManager : null;
+
+    const pushMap = (map, key, entry) => {
+      if (!key) return;
+      let arr = map.get(key);
+      if (!arr) {
+        arr = [];
+        map.set(key, arr);
+      }
+      arr.push(entry);
+    };
+
+    for (const [existingId, assignedCat] of Object.entries(this._assignments)) {
+      if (!this._isValidCategoryId(assignedCat)) continue;
+      const normCat = this._normalizeCatId(assignedCat);
+      const songObj = this._resolveExistingSongObject(existingId);
+      const entry = { existingId, category: assignedCat, normCat, songObj };
+      idIdx.set(existingId, entry);
+      if (!songObj || !gsim) continue;
+
+      const ver = gsim.extractVersion(songObj);
+      const isrc = gsim.getIsrc(songObj);
+      if (isrc) pushMap(isrcIdx, `${isrc}::${ver}`, entry);
+
+      const pids = gsim.extractProviderIds(songObj);
+      for (const [prov, pid] of Object.entries(pids)) {
+        if (pid) pushMap(pidIdx, `${prov}:${pid}::${ver}`, entry);
+      }
+
+      const normT = gsim._normalizeTitleForIdentity(songObj.title || songObj.name);
+      if (normT) pushMap(tvIdx, `${normT}::${ver}`, entry);
+    }
+
+    this._idIndex = idIdx;
+    this._isrcIndex = isrcIdx;
+    this._pidIndex = pidIdx;
+    this._titleVerIndex = tvIdx;
+    this._indexMasterRef = curMasterRef;
+    this._indexDirty = false;
+  },
 
   _load() {
     if (this._assignments === null) {
       const raw = safeGetStorage(MANUAL_CATEGORIES_STORAGE_KEY, {});
       this._assignments = (raw && typeof raw === "object" && !Array.isArray(raw)) ? { ...raw } : {};
+      this._indexDirty = true;
     }
     if (this._songSnapshots === null) {
       const rawSnaps = safeGetStorage(MANUAL_CATEGORY_SONGS_STORAGE_KEY, {});
       this._songSnapshots = (rawSnaps && typeof rawSnaps === "object" && !Array.isArray(rawSnaps)) ? { ...rawSnaps } : {};
+      this._indexDirty = true;
     }
     if (this._customCategories === null) {
       const rawCustom = safeGetStorage(CUSTOM_CATEGORIES_STORAGE_KEY, []);
@@ -5892,6 +6031,7 @@ const ManualCategoryManager = {
   },
 
   _saveAssignments() {
+    this._invalidateIndex();
     const ok = _safePersistVerify(MANUAL_CATEGORIES_STORAGE_KEY, this._assignments || {});
     const db = _getMusicDB();
     if (ok && db && typeof db.putSetting === "function") {
@@ -5901,6 +6041,7 @@ const ManualCategoryManager = {
   },
 
   _saveSnapshots() {
+    this._invalidateIndex();
     const ok = _safePersistVerify(MANUAL_CATEGORY_SONGS_STORAGE_KEY, this._songSnapshots || {});
     const db = _getMusicDB();
     if (ok && db && typeof db.putSetting === "function") {
@@ -5946,9 +6087,11 @@ const ManualCategoryManager = {
           if (dbSnapsObj[sid] && !this._songSnapshots[sid]) {
             this._songSnapshots[sid] = _buildSongSnapshot(dbSnapsObj[sid]) || dbSnapsObj[sid];
           }
+          this._invalidateIndex();
           changed = true;
         }
         if (changed) {
+          this._invalidateIndex();
           _safePersistVerify(MANUAL_CATEGORIES_STORAGE_KEY, this._assignments);
           _safePersistVerify(MANUAL_CATEGORY_SONGS_STORAGE_KEY, this._songSnapshots);
         }
@@ -5963,6 +6106,7 @@ const ManualCategoryManager = {
           }
         }
         if (snapChanged) {
+          this._invalidateIndex();
           _safePersistVerify(MANUAL_CATEGORY_SONGS_STORAGE_KEY, this._songSnapshots);
           changed = true;
         }
@@ -6036,10 +6180,8 @@ const ManualCategoryManager = {
     const id = String(existingId || "");
     if (!id) return null;
     const snap = this._songSnapshots[id] || null;
-    const masterList = (typeof AppState !== "undefined" && Array.isArray(AppState.masterSongs)) ? AppState.masterSongs : [];
-    const fromMaster = masterList.find(s => s && String(s.id) === id) || null;
+    const fromMaster = getMasterSongMap().get(id) || null;
     if (snap && fromMaster) {
-      // Combine identity fields without mutating either object
       return {
         ...fromMaster,
         ...snap,
@@ -6052,19 +6194,18 @@ const ManualCategoryManager = {
     return snap || fromMaster || null;
   },
 
-  // Finds an existing category match by exact ID FIRST, then globally across ALL providers
-  // (ISRC, provider IDs, verified metadata + duration with strict version separation!).
-  findCategoryMatch(songOrId) {
-    this._load();
+  _lookupIndexedMatch(songOrId, filterNormCat = null) {
+    this._ensureIndex();
     if (!songOrId) return null;
     const id = (typeof songOrId === "string" || typeof songOrId === "number")
       ? String(songOrId)
       : (songOrId && songOrId.id ? String(songOrId.id) : "");
 
-    if (id && Object.prototype.hasOwnProperty.call(this._assignments, id)) {
-      const assigned = this._assignments[id];
-      if (this._isValidCategoryId(assigned)) {
-        return { category: assigned, existingId: id, reason: "id" };
+    // 1. Exact ID lookup — O(1)
+    if (id) {
+      const hit = this._idIndex.get(id);
+      if (hit && (!filterNormCat || hit.normCat === filterNormCat)) {
+        return { category: hit.category, existingId: hit.existingId, reason: "id" };
       }
     }
 
@@ -6073,22 +6214,68 @@ const ManualCategoryManager = {
       : this._resolveExistingSongObject(id);
     if (!incomingSong || typeof GlobalSongIdentityManager === "undefined") return null;
 
-    for (const [existingId, assignedCat] of Object.entries(this._assignments)) {
-      if (!this._isValidCategoryId(assignedCat)) continue;
-      const existingObj = this._resolveExistingSongObject(existingId);
-      if (!existingObj) continue;
-      const chk = GlobalSongIdentityManager.areSameRecording(existingObj, incomingSong);
-      if (chk.match) {
-        return { category: assignedCat, existingId, reason: chk.reason };
+    const gsim = GlobalSongIdentityManager;
+    const ver = gsim.extractVersion(incomingSong);
+
+    // 2. ISRC + version lookup — O(1)
+    const isrc = gsim.getIsrc(incomingSong);
+    if (isrc) {
+      const bucket = this._isrcIndex.get(`${isrc}::${ver}`);
+      if (bucket) {
+        for (let i = 0; i < bucket.length; i++) {
+          const e = bucket[i];
+          if (!filterNormCat || e.normCat === filterNormCat) {
+            return { category: e.category, existingId: e.existingId, reason: "isrc" };
+          }
+        }
       }
     }
+
+    // 3. Provider ID + version lookup — O(1)
+    const pids = gsim.extractProviderIds(incomingSong);
+    for (const [prov, pid] of Object.entries(pids)) {
+      if (!pid) continue;
+      const bucket = this._pidIndex.get(`${prov}:${pid}::${ver}`);
+      if (bucket) {
+        for (let i = 0; i < bucket.length; i++) {
+          const e = bucket[i];
+          if (!filterNormCat || e.normCat === filterNormCat) {
+            return { category: e.category, existingId: e.existingId, reason: `provider_id:${prov}` };
+          }
+        }
+      }
+    }
+
+    // 4. Normalized Title + version bucket — O(1) average (only checks tracks sharing exact same title & version!)
+    const normT = gsim._normalizeTitleForIdentity(incomingSong.title || incomingSong.name);
+    if (normT) {
+      const bucket = this._titleVerIndex.get(`${normT}::${ver}`);
+      if (bucket) {
+        for (let i = 0; i < bucket.length; i++) {
+          const e = bucket[i];
+          if (filterNormCat && e.normCat !== filterNormCat) continue;
+          if (!e.songObj) continue;
+          const chk = gsim.areSameRecording(e.songObj, incomingSong);
+          if (chk.match) {
+            return { category: e.category, existingId: e.existingId, reason: chk.reason };
+          }
+        }
+      }
+    }
+
     return null;
+  },
+
+  // Finds an existing category match by exact ID FIRST, then globally across ALL providers
+  // using the O(1) identity index (ISRC, provider IDs, verified metadata + strict version separation!).
+  findCategoryMatch(songOrId) {
+    return this._lookupIndexedMatch(songOrId, null);
   },
 
   // Returns assigned category ID or null when unassigned (NEVER returns "uncategorized"!)
   // Recognizes cross-provider matches so Spotify/YouTube cards show Added when JioSaavn copy is in Melody!
   getCategory(songOrId) {
-    const hit = this.findCategoryMatch(songOrId);
+    const hit = this._lookupIndexedMatch(songOrId, null);
     return hit ? hit.category : null;
   },
 
@@ -6100,31 +6287,12 @@ const ManualCategoryManager = {
     return this.getCategory(songOrId) !== null;
   },
 
-  // Check if the same recording is ALREADY inside targetCatId across ALL previously added songs!
-  // Uses exact ID, ISRC, provider IDs, and verified metadata + strict version separation!
+  // Check if the same recording is ALREADY inside targetCatId across ALL previously added songs — O(1)!
   findDuplicateInCategory(songOrId, catId) {
-    this._load();
     const targetCat = this._normalizeCatId(catId);
     if (!songOrId || !targetCat) return null;
-    const incomingId = (typeof songOrId === "object") ? String(songOrId.id || "") : String(songOrId);
-    const incomingSong = (typeof songOrId === "object")
-      ? songOrId
-      : this._resolveExistingSongObject(incomingId);
-
-    for (const [existingId, existingCat] of Object.entries(this._assignments)) {
-      if (this._normalizeCatId(existingCat) !== targetCat) continue;
-      if (incomingId && existingId === incomingId) {
-        return { existingId, reason: "id" };
-      }
-      if (incomingSong && typeof GlobalSongIdentityManager !== "undefined") {
-        const existingObj = this._resolveExistingSongObject(existingId);
-        if (existingObj) {
-          const chk = GlobalSongIdentityManager.areSameRecording(existingObj, incomingSong);
-          if (chk.match) return { existingId, reason: chk.reason };
-        }
-      }
-    }
-    return null;
+    const hit = this._lookupIndexedMatch(songOrId, targetCat);
+    return hit ? { existingId: hit.existingId, reason: hit.reason } : null;
   },
 
   // Single Source of Truth for retrieving & displaying all songs inside a manual category!
@@ -6137,12 +6305,9 @@ const ManualCategoryManager = {
     const results = [];
     const seenIds = new Set();
     const seenFps = new Set();
-    const masterList = (typeof AppState !== "undefined" && Array.isArray(AppState.masterSongs)) ? AppState.masterSongs : [];
-    const masterMap = new Map();
-    for (let i = 0; i < masterList.length; i++) {
-      const ms = masterList[i];
-      if (ms && ms.id) masterMap.set(String(ms.id), ms);
-    }
+    const masterMap = getMasterSongMap();
+    const gsim = (typeof GlobalSongIdentityManager !== "undefined") ? GlobalSongIdentityManager : null;
+    const seenKeys = new Set();
 
     for (const [sid, assignedCat] of Object.entries(this._assignments)) {
       if (this._normalizeCatId(assignedCat) !== targetCat) continue;
@@ -6150,10 +6315,15 @@ const ManualCategoryManager = {
       const songObj = masterMap.get(sid) || this._songSnapshots[sid] || null;
       if (!songObj) continue;
 
-      // Cross-provider duplicate guard (keeps different versions strictly separate!)
-      if (typeof GlobalSongIdentityManager !== "undefined") {
-        const dupHit = GlobalSongIdentityManager.findExistingInList(songObj, results);
-        if (dupHit) continue;
+      // O(1) cross-provider dedup check (keeps different versions strictly separate!)
+      if (gsim) {
+        const ver = gsim.extractVersion(songObj);
+        const isrc = gsim.getIsrc(songObj);
+        const isrcKey = isrc ? `isrc:${isrc}::${ver}` : "";
+        const normKey = gsim.getSearchDedupeKey(songObj);
+        if ((isrcKey && seenKeys.has(isrcKey)) || (normKey && seenKeys.has(normKey))) continue;
+        if (isrcKey) seenKeys.add(isrcKey);
+        if (normKey) seenKeys.add(normKey);
       } else {
         const fp = _getSongStableFingerprint(songObj);
         if (fp && seenFps.has(fp)) continue;
@@ -6224,9 +6394,13 @@ const ManualCategoryManager = {
         // Roll back in-memory state if storage write failed!
         if (hadPrevCat) this._assignments[id] = prevCat; else delete this._assignments[id];
         if (hadPrevSnap) this._songSnapshots[id] = prevSnap; else delete this._songSnapshots[id];
+        this._invalidateIndex();
         return { ok: false, duplicate: false, error: "storage_write_failed" };
       }
 
+      if (targetCat === "melody" && songObj) {
+        this._syncMelodyAddBackend(this._songSnapshots[id] || songObj);
+      }
       return { ok: true, duplicate: false, category: targetCat, movedFrom: prevCat || null };
     } finally {
       this._inFlightKeys.delete(lockKey);
@@ -6254,7 +6428,11 @@ const ManualCategoryManager = {
       if (!okA || !okS) {
         if (prevCat !== undefined) this._assignments[targetId] = prevCat;
         if (prevSnap !== undefined) this._songSnapshots[targetId] = prevSnap;
+        this._invalidateIndex();
         return prevCat || null;
+      }
+      if (this._normalizeCatId(prevCat) === "melody") {
+        this._syncMelodyDeleteBackend(targetId);
       }
       return null;
     }
@@ -7003,11 +7181,16 @@ function songMatchesFavType(song, type) {
 function _findLoadedSongObjectById(songId) {
   const sid = String(songId || "");
   if (!sid) return null;
-  return (Array.isArray(AppState.searchResults) ? AppState.searchResults.find(s => s && String(s.id) === sid) : null) ||
-         (Array.isArray(AppState.masterSongs) ? AppState.masterSongs.find(s => s && String(s.id) === sid) : null) ||
-         (Array.isArray(AppState.songs) ? AppState.songs.find(s => s && String(s.id) === sid) : null) ||
-         (ManualCategoryManager._songSnapshots ? ManualCategoryManager._songSnapshots[sid] : null) ||
-         null;
+  if (AppState._renderedPoolMap && AppState._renderedPoolMap.has(sid)) {
+    return AppState._renderedPoolMap.get(sid);
+  }
+  const masterHit = getMasterSongMap().get(sid);
+  if (masterHit) return masterHit;
+  if (Array.isArray(AppState.searchResults)) {
+    const s = AppState.searchResults.find(x => x && String(x.id) === sid);
+    if (s) return s;
+  }
+  return (ManualCategoryManager._songSnapshots ? ManualCategoryManager._songSnapshots[sid] : null) || null;
 }
 
 // Updates ALL visible cards matching the same recording across ALL providers (JioSaavn, Spotify, YouTube, etc.)
@@ -7017,9 +7200,7 @@ function syncCategoryBadgesForSong(targetSong) {
   const gsim = (typeof GlobalSongIdentityManager !== "undefined") ? GlobalSongIdentityManager : null;
   const catMatch = ManualCategoryManager.findCategoryMatch(targetSong);
   const def = catMatch ? ManualCategoryManager.getDefinition(catMatch.category) : null;
-  const melodyDup = ManualCategoryManager.findDuplicateInCategory(targetSong, "melody");
-  const isInMelody = Boolean(melodyDup);
-  const inMelodyView = Boolean(AppState.activeType === "melody");
+  const isInMelody = Boolean(catMatch && ManualCategoryManager._normalizeCatId(catMatch.category) === "melody");
 
   document.querySelectorAll(".song-card").forEach(card => {
     const cid = card.dataset ? String(card.dataset.id || "") : "";
@@ -7054,31 +7235,11 @@ function syncCategoryBadgesForSong(targetSong) {
       }
     }
 
-    const melBtn = wrap.querySelector(".card-melody-btn");
-    if (melBtn) {
-      if (isInMelody) {
-        melBtn.textContent = "✓ Added";
-        melBtn.title = "Already Added to Melody";
-        melBtn.classList.remove("is-add");
-        melBtn.classList.add("is-added");
-        melBtn.disabled = true;
-        melBtn.dataset.matchedId = melodyDup.existingId;
-      } else {
-        melBtn.textContent = "＋ Melody";
-        melBtn.title = "Add to Melody";
-        melBtn.classList.add("is-add");
-        melBtn.classList.remove("is-added");
-        melBtn.disabled = false;
-        delete melBtn.dataset.matchedId;
-      }
-    }
-
-    // Keep quick remove button synchronized in DOM if present
     const remBtn = wrap.querySelector(".card-remove-cat-btn");
     if (remBtn && !isInMelody && remBtn.dataset.cat === "melody") {
       if (remBtn.parentNode) remBtn.parentNode.removeChild(remBtn);
-    } else if (remBtn && isInMelody && !inMelodyView) {
-      remBtn.dataset.matchedId = melodyDup.existingId;
+    } else if (remBtn && catMatch) {
+      remBtn.dataset.matchedId = catMatch.existingId;
     }
   });
 }
@@ -8009,8 +8170,9 @@ function renderContent() {
   } else if (AppState.activeSection === "era_now") {
     filtered = filtered.filter(s => s.era === "now");
   } else if (isFavourites) {
+    const masterMap = getMasterSongMap();
     filtered = AppState.favourites
-      .map(id => AppState.masterSongs.find(s => s.id === id))
+      .map(id => masterMap.get(String(id)))
       .filter(Boolean);
 
     // Apply Favourite Type Filter (Melody, Kuthu, Love, Sad Melody, Folk, Film Album)
@@ -8043,8 +8205,9 @@ function renderContent() {
       filtered.sort((a, b) => (b.duration || 0) - (a.duration || 0));
     }
   } else if (isHistory) {
+    const masterMap = getMasterSongMap();
     filtered = AppState.history
-      .map(id => AppState.masterSongs.find(s => s.id === id))
+      .map(id => masterMap.get(String(id)))
       .filter(Boolean);
   }
 
@@ -8836,7 +8999,7 @@ function createSongCardHTML(song) {
   return `
     <div class="song-card ${isThisPlaying ? 'now-playing' : ''}" data-id="${escapeAttr(song.id)}">
       <div class="card-thumb-wrap">
-        <img class="card-thumb-img" src="${safeCover}" alt="${escapeAttr(song.title)}" loading="lazy" decoding="async" onerror="this.src='static/images/only_friends_theme.svg'" />
+        <img class="card-thumb-img" src="${safeCover}" alt="${escapeAttr(song.title)}" loading="lazy" decoding="async" fetchpriority="low" onerror="this.src='static/images/only_friends_theme.svg'" />
         <span class="card-category-tag">${escapeHTML(song.language || "Music")}</span>
         ${(() => {
           const v = detectSongVersionType(song);
@@ -8857,29 +9020,27 @@ function createSongCardHTML(song) {
         <h3 class="card-title" title="${escapeAttr(song.title)}">${escapeHTML(song.title)}</h3>
         <p class="card-artist" title="${escapeAttr(song.artist)}">${escapeHTML(song.artist)}${movieBadge}</p>
         ${(() => {
+          // Single O(1) indexed lookup per card (previously ran two O(M * 7200) scans!)
           const catMatch = ManualCategoryManager.findCategoryMatch(song);
           const catId = catMatch ? catMatch.category : null;
           const def = catId ? ManualCategoryManager.getDefinition(catId) : null;
-          const melodyDup = ManualCategoryManager.findDuplicateInCategory(song, "melody");
-          const isInMelody = Boolean(melodyDup);
+          const isInMelody = Boolean(catId && ManualCategoryManager._normalizeCatId(catId) === "melody");
           const isAssigned = Boolean(def);
           const labelTxt = isAssigned ? (isInMelody ? `${def.label} ✓` : def.label) : "＋ Category";
           const titleTxt = isInMelody
-            ? `Already Added to Melody (Downloads/${def ? def.folder : "Melody"}/) — Tap to manage`
+            ? `Already Added to Melody (Downloads/${def.folder}/) — Tap to manage`
             : (isAssigned
               ? `Manual category: ${def.label} (Downloads/${def.folder}/) — Tap or long-press to change`
               : "Long-press song or tap to assign a manual category");
           const inCategoryView = AppState.activeType && AppState.activeType !== "all" && AppState.activeType !== "spotify";
-          const showQuickRemove = isAssigned && (inCategoryView || isInMelody);
+          const showQuickRemove = isAssigned && inCategoryView;
           const matchedIdAttr = catMatch ? ` data-matched-id="${escapeAttr(catMatch.existingId)}"` : "";
-          const melodyRemoveIdAttr = melodyDup ? ` data-matched-id="${escapeAttr(melodyDup.existingId)}"` : matchedIdAttr;
           return `
             <div class="card-genre-wrap" style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
               <button type="button" class="card-genre-badge card-category-picker-btn ${isAssigned ? 'is-assigned' : 'is-unassigned'}" data-id="${escapeAttr(song.id)}"${matchedIdAttr} title="${escapeAttr(titleTxt)}" aria-label="${escapeAttr(titleTxt)}">
                 ${escapeHTML(labelTxt)}
               </button>
-              ${!isInMelody ? `<button type="button" class="card-genre-badge card-melody-btn is-add" data-id="${escapeAttr(song.id)}" title="Add to Melody" aria-label="Add ${escapeAttr(song.title)} to Melody">＋ Melody</button>` : ""}
-              ${showQuickRemove ? `<button type="button" class="card-genre-badge card-remove-cat-btn" data-id="${escapeAttr(song.id)}"${melodyRemoveIdAttr} data-cat="${escapeAttr(isInMelody ? "melody" : catId)}" title="Remove from ${escapeAttr(isInMelody ? "Melody" : def.folder)}" aria-label="Remove ${escapeAttr(song.title)} from ${escapeAttr(isInMelody ? "Melody" : def.folder)}" style="background:rgba(239,68,68,0.14); border-color:rgba(239,68,68,0.42); color:#fca5a5;">✕ Remove</button>` : ""}
+              ${showQuickRemove ? `<button type="button" class="card-genre-badge card-remove-cat-btn" data-id="${escapeAttr(song.id)}"${matchedIdAttr} data-cat="${escapeAttr(catId)}" title="Remove from ${escapeAttr(def.folder)}" aria-label="Remove ${escapeAttr(song.title)} from ${escapeAttr(def.folder)}" style="background:rgba(239,68,68,0.14); border-color:rgba(239,68,68,0.42); color:#fca5a5;">✕ Remove</button>` : ""}
             </div>
           `;
         })()}
@@ -8896,200 +9057,144 @@ function createSongCardHTML(song) {
   `;
 }
 
-// Attach event listeners to song cards
+// Delegated Card Event Controller (Mobile Speed Fix!)
+// Attaches ONE single set of listeners on DOM.contentContainer instead of 250-500 per-card listeners on every render!
+let _delegatedCardContainer = null;
+let _delegatedLastPlayTime = 0;
+
 function attachCardListeners(pool = []) {
+  const poolMap = new Map();
+  if (Array.isArray(pool)) {
+    for (let i = 0; i < pool.length; i++) {
+      const s = pool[i];
+      if (s && s.id) poolMap.set(String(s.id), s);
+    }
+  }
+  AppState._renderedPoolMap = poolMap;
+
+  const container = (typeof DOM !== "undefined" && DOM.contentContainer) ? DOM.contentContainer : null;
+  if (!container || _delegatedCardContainer === container) return;
+  _delegatedCardContainer = container;
+
   const getSongById = (id) => {
-    return pool.find(s => String(s.id) === String(id)) ||
-           AppState.searchResults.find(s => String(s.id) === String(id)) ||
-           AppState.masterSongs.find(s => String(s.id) === String(id)) ||
-           AppState.songs.find(s => String(s.id) === String(id));
+    const sid = String(id || "");
+    if (!sid) return null;
+    if (AppState._renderedPoolMap && AppState._renderedPoolMap.has(sid)) {
+      return AppState._renderedPoolMap.get(sid);
+    }
+    const masterHit = getMasterSongMap().get(sid);
+    if (masterHit) return masterHit;
+    if (Array.isArray(AppState.searchResults)) {
+      const s = AppState.searchResults.find(x => x && String(x.id) === sid);
+      if (s) return s;
+    }
+    return (ManualCategoryManager._songSnapshots ? ManualCategoryManager._songSnapshots[sid] : null) || null;
   };
 
-  let lastPlayTriggerTime = 0;
+  let longPressTimer = null;
+  let longPressFired = false;
+  let startX = 0;
+  let startY = 0;
 
-  // Play button triggers (click with debounce guard; no conflicting touchend scroll hijack)
-  document.querySelectorAll(".card-play-trigger").forEach(btn => {
-    const handlePlay = (e) => {
-      e.stopPropagation();
-      const now = Date.now();
-      if (now - lastPlayTriggerTime < 300) return;
-      lastPlayTriggerTime = now;
+  const cancelLongPress = () => {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+  };
 
-      const song = getSongById(btn.dataset.id);
-      if (song) {
-        if (AppState.currentSong && AppState.currentSong.id === song.id) {
-          togglePlayPause();
-        } else {
-          const isFavContext = AppState.activeSection === "favourites" || (btn.closest && btn.closest(".favourites-section"));
-          if (isFavContext) {
-            AppState.isPlayingFavourites = true;
-            const favList = getActiveFavouritesList();
-            AppState.queue = favList;
-            playSong(song, true);
-          } else {
-            AppState.isPlayingFavourites = false;
-            playSong(song);
-          }
-        }
-      }
-    };
-    btn.addEventListener("click", handlePlay);
-  });
-
-  // Entire Card Click plays track + 500ms Long-Press / Right-Click opens Manual Category Selection Popup!
-  document.querySelectorAll(".song-card").forEach(card => {
-    let longPressTimer = null;
-    let longPressFired = false;
-    let startX = 0;
-    let startY = 0;
-
-    const cancelLongPress = () => {
-      if (longPressTimer) {
-        clearTimeout(longPressTimer);
-        longPressTimer = null;
-      }
-    };
-
-    card.addEventListener("touchstart", (e) => {
-      if (e.target.closest("button") || e.target.closest("a") || e.target.closest("input")) return;
-      longPressFired = false;
-      const touch = e.touches && e.touches[0];
-      startX = touch ? touch.clientX : 0;
-      startY = touch ? touch.clientY : 0;
-      cancelLongPress();
-      longPressTimer = setTimeout(() => {
-        longPressFired = true;
-        const song = getSongById(card.dataset.id);
-        if (song) {
-          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
-            try { navigator.vibrate(25); } catch (_) {}
-          }
-          openCategoryPickerModal(song);
-        }
-      }, 500);
-    }, { passive: true });
-
-    card.addEventListener("touchmove", (e) => {
-      if (!longPressTimer) return;
-      const touch = e.touches && e.touches[0];
-      if (!touch) return;
-      if (Math.abs(touch.clientX - startX) > 10 || Math.abs(touch.clientY - startY) > 10) {
-        cancelLongPress();
-      }
-    }, { passive: true });
-
-    card.addEventListener("touchend", cancelLongPress, { passive: true });
-    card.addEventListener("touchcancel", cancelLongPress, { passive: true });
-
-    card.addEventListener("contextmenu", (e) => {
-      if (e.target.closest("input") || e.target.closest("textarea")) return;
-      e.preventDefault();
-      cancelLongPress();
-      const song = getSongById(card.dataset.id);
-      if (song) openCategoryPickerModal(song);
-    });
-
-    card.addEventListener("click", (e) => {
-      if (longPressFired) {
-        longPressFired = false;
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-      if (e.target.closest("button") || e.target.closest("a") || e.target.closest("input")) return;
-      const now = Date.now();
-      if (now - lastPlayTriggerTime < 300) return;
-      lastPlayTriggerTime = now;
-
-      const song = getSongById(card.dataset.id);
-      if (song) {
-        if (AppState.currentSong && AppState.currentSong.id === song.id) {
-          togglePlayPause();
-        } else {
-          const isFavContext = AppState.activeSection === "favourites" || (card.closest && card.closest(".favourites-section"));
-          if (isFavContext) {
-            AppState.isPlayingFavourites = true;
-            const favList = getActiveFavouritesList();
-            AppState.queue = favList;
-            playSong(song, true);
-          } else {
-            AppState.isPlayingFavourites = false;
-            playSong(song);
-          }
-        }
-      }
-    });
-  });
-
-  // Manual Category Picker triggers (100% manual — never auto-assigned)
-  document.querySelectorAll(".card-category-picker-btn").forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const song = getSongById(btn.dataset.id);
-      if (song) openCategoryPickerModal(song);
-    });
-  });
-
-  // 1-Tap Add to Melody (strict global duplicate check across ALL providers & stored records)
-  document.querySelectorAll(".card-melody-btn").forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const song = getSongById(btn.dataset.id);
-      if (!song) return;
-      const res = ManualCategoryManager.addSongToCategory(song, "melody");
-      if (res.duplicate) {
-        showToast("Already Added to Melody", "warning");
-        syncCategoryBadgesForSong(song);
-        if (AppState.activeType === "melody") renderContent();
-        return;
-      }
-      if (!res.ok) {
-        showToast("Unable to Save", "error");
-        return;
-      }
-      showToast("Added to Melody Successfully", "success");
-      syncCategoryBadgesForSong(song);
-      // Re-render cards in search/browse so the Remove button appears cleanly right away
-      if (AppState.activeType === "melody") {
-        renderContent();
+  const triggerPlayForCard = (song, sourceEl) => {
+    if (!song) return;
+    if (AppState.currentSong && AppState.currentSong.id === song.id) {
+      togglePlayPause();
+    } else {
+      const isFavContext = AppState.activeSection === "favourites" || (sourceEl && sourceEl.closest && sourceEl.closest(".favourites-section"));
+      if (isFavContext) {
+        AppState.isPlayingFavourites = true;
+        AppState.queue = getActiveFavouritesList();
+        playSong(song, true);
       } else {
-        const wrap = btn.closest(".card-genre-wrap");
-        if (wrap && !wrap.querySelector(".card-remove-cat-btn")) {
-          const rem = document.createElement("button");
-          rem.type = "button";
-          rem.className = "card-genre-badge card-remove-cat-btn";
-          rem.dataset.id = String(song.id);
-          rem.dataset.matchedId = String(song.id);
-          rem.dataset.cat = "melody";
-          rem.title = "Remove from Melody";
-          rem.setAttribute("aria-label", `Remove ${song.title || "Song"} from Melody`);
-          rem.style.cssText = "background:rgba(239,68,68,0.14); border-color:rgba(239,68,68,0.42); color:#fca5a5;";
-          rem.textContent = "✕ Remove";
-          rem.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            const targetId = rem.dataset.matchedId || song.id;
-            ManualCategoryManager.removeCategory(targetId, "melody");
-            if (ManualCategoryManager.findDuplicateInCategory(song, "melody")) {
-              showToast("❌ Could not remove from Melody.", "error");
-              return;
-            }
-            showToast(`🗑️ Removed "${song.title}" from Melody.`, "info");
-            renderContent();
-          });
-          wrap.appendChild(rem);
-        }
-        if (btn.parentNode) btn.parentNode.removeChild(btn);
+        AppState.isPlayingFavourites = false;
+        playSong(song);
       }
-    });
+    }
+  };
+
+  container.addEventListener("touchstart", (e) => {
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const card = target.closest(".song-card");
+    if (!card) return;
+    if (target.closest("button") || target.closest("a") || target.closest("input")) return;
+    longPressFired = false;
+    const touch = e.touches && e.touches[0];
+    startX = touch ? touch.clientX : 0;
+    startY = touch ? touch.clientY : 0;
+    cancelLongPress();
+    longPressTimer = setTimeout(() => {
+      longPressFired = true;
+      const song = getSongById(card.dataset.id);
+      if (song) {
+        if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+          try { navigator.vibrate(25); } catch (_) {}
+        }
+        openCategoryPickerModal(song);
+      }
+    }, 500);
+  }, { passive: true });
+
+  container.addEventListener("touchmove", (e) => {
+    if (!longPressTimer) return;
+    const touch = e.touches && e.touches[0];
+    if (!touch) return;
+    if (Math.abs(touch.clientX - startX) > 10 || Math.abs(touch.clientY - startY) > 10) {
+      cancelLongPress();
+    }
+  }, { passive: true });
+
+  container.addEventListener("touchend", cancelLongPress, { passive: true });
+  container.addEventListener("touchcancel", cancelLongPress, { passive: true });
+
+  container.addEventListener("contextmenu", (e) => {
+    const target = e.target;
+    if (!target || !target.closest) return;
+    if (target.closest("input") || target.closest("textarea")) return;
+    const card = target.closest(".song-card");
+    if (!card) return;
+    e.preventDefault();
+    cancelLongPress();
+    const song = getSongById(card.dataset.id);
+    if (song) openCategoryPickerModal(song);
   });
 
-  // 1-Tap Remove from Current Category (supports cross-provider matchedId removal!) — immediate update + persistent removal
-  document.querySelectorAll(".card-remove-cat-btn").forEach(btn => {
-    btn.addEventListener("click", (e) => {
+  container.addEventListener("click", (e) => {
+    const target = e.target;
+    if (!target || !target.closest) return;
+
+    const playBtn = target.closest(".card-play-trigger");
+    if (playBtn) {
       e.stopPropagation();
-      const songId = btn.dataset.id;
-      const matchedId = btn.dataset.matchedId || songId;
-      const catId = btn.dataset.cat;
+      const now = Date.now();
+      if (now - _delegatedLastPlayTime < 300) return;
+      _delegatedLastPlayTime = now;
+      triggerPlayForCard(getSongById(playBtn.dataset.id), playBtn);
+      return;
+    }
+
+    const catBtn = target.closest(".card-category-picker-btn");
+    if (catBtn) {
+      e.stopPropagation();
+      const song = getSongById(catBtn.dataset.id);
+      if (song) openCategoryPickerModal(song);
+      return;
+    }
+
+    const remCatBtn = target.closest(".card-remove-cat-btn");
+    if (remCatBtn) {
+      e.stopPropagation();
+      const songId = remCatBtn.dataset.id;
+      const matchedId = remCatBtn.dataset.matchedId || songId;
+      const catId = remCatBtn.dataset.cat;
       const def = ManualCategoryManager.getDefinition(catId);
       const catName = def ? def.folder : "category";
       const song = getSongById(songId);
@@ -9100,50 +9205,60 @@ function attachCardListeners(pool = []) {
       }
       showToast(`🗑️ Removed "${song ? song.title : "Song"}" from ${catName}.`, "info");
       renderContent();
-    });
-  });
+      return;
+    }
 
-  // Two-Way Delete Download triggers
-  document.querySelectorAll(".card-delete-download-btn").forEach(btn => {
-    btn.addEventListener("click", (e) => {
+    const delDlBtn = target.closest(".card-delete-download-btn");
+    if (delDlBtn) {
       e.stopPropagation();
-      const song = getSongById(btn.dataset.id) || btn.dataset.id;
+      const song = getSongById(delDlBtn.dataset.id) || delDlBtn.dataset.id;
       DownloadSyncManager.deleteDownloadedFile(song);
-    });
-  });
+      return;
+    }
 
-  // Favourite button triggers
-  document.querySelectorAll(".fav-btn").forEach(btn => {
-    btn.addEventListener("click", (e) => {
+    const favBtn = target.closest(".fav-btn");
+    if (favBtn) {
       e.stopPropagation();
-      toggleFavourite(btn.dataset.id);
-    });
-  });
+      toggleFavourite(favBtn.dataset.id);
+      return;
+    }
 
-  // Download triggers (authorized files only)
-  document.querySelectorAll(".card-download-trigger").forEach(btn => {
-    btn.addEventListener("click", (e) => {
+    const dlBtn = target.closest(".card-download-trigger");
+    if (dlBtn) {
       e.stopPropagation();
-      const song = getSongById(btn.dataset.id);
-      if (song) handleDownloadAction(song, btn);
-    });
-  });
+      const song = getSongById(dlBtn.dataset.id);
+      if (song) handleDownloadAction(song, dlBtn);
+      return;
+    }
 
-  // Mobile Default Music App triggers
-  document.querySelectorAll(".card-musicapp-trigger").forEach(btn => {
-    btn.addEventListener("click", (e) => {
+    const musicAppBtn = target.closest(".card-musicapp-trigger");
+    if (musicAppBtn) {
       e.stopPropagation();
-      const song = getSongById(btn.dataset.id);
+      const song = getSongById(musicAppBtn.dataset.id);
       if (song) handleOpenInMobileMusicApp(song);
-    });
-  });
+      return;
+    }
 
-  // Stream-only info triggers
-  document.querySelectorAll(".card-stream-info").forEach(btn => {
-    btn.addEventListener("click", (e) => {
+    const streamInfoBtn = target.closest(".card-stream-info");
+    if (streamInfoBtn) {
       e.stopPropagation();
       showToast("ℹ️ This track is licensed for in-app streaming. Tap ▶ to listen freely!", "info");
-    });
+      return;
+    }
+
+    const card = target.closest(".song-card");
+    if (!card) return;
+    if (longPressFired) {
+      longPressFired = false;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (target.closest("button") || target.closest("a") || target.closest("input")) return;
+    const now = Date.now();
+    if (now - _delegatedLastPlayTime < 300) return;
+    _delegatedLastPlayTime = now;
+    triggerPlayForCard(getSongById(card.dataset.id), card);
   });
 }
 

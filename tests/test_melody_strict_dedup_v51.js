@@ -250,16 +250,16 @@ function loadApp(existingStore = {}, mockDb = null) {
   assert.strictEqual(afterABC[0].cover_url, "https://cdn.example/jio_a.jpg");
   console.log("[PASS] Test 1: Song A, B, C blocked across JioSaavn -> Spotify -> YouTube (3 entries, originals unchanged)");
 
-  // TEST 2: Button states reflect cross-provider Added state
+  // TEST 2: Button states reflect cross-provider Added state WITHOUT extra ＋ Melody card button
   assert.strictEqual(ManualCategoryManager.getCategory(songs[0].sp), "melody");
   assert.strictEqual(ManualCategoryManager.getCategory(songs[0].yt), "melody");
   const spCardHTML = ctx.createSongCardHTML(songs[0].sp);
   assert(spCardHTML.includes("Melody ✓"), "Spotify card must show Melody ✓ state");
-  assert(!spCardHTML.includes("card-melody-btn is-add"), "Spotify card must NOT show Add to Melody button");
-  assert(spCardHTML.includes(`data-matched-id="${songs[0].jio.id}"`), "Remove button must target stored JioSaavn ID");
-  console.log("[PASS] Test 2: Cross-provider song card shows Added state & targets stored ID (no Add button)");
+  assert(!spCardHTML.includes("card-melody-btn"), "Card must NOT render extra ＋ Melody button");
+  assert(spCardHTML.includes(`data-matched-id="${songs[0].jio.id}"`), "Card badge must target stored JioSaavn ID");
+  console.log("[PASS] Test 2: Cross-provider song card shows Melody ✓ cleanly (no extra ＋ Melody button)");
 
-  // TEST 3: Different song adds normally & shows Add to Melody button
+  // TEST 3: Different song stays clean (＋ Category only) and adds normally
   const diffSong = {
     id: "saavn_diff_9",
     title: "Ennavale Adi Ennavale",
@@ -269,10 +269,11 @@ function loadApp(existingStore = {}, mockDb = null) {
     source: "jiosaavn"
   };
   const diffCardBefore = ctx.createSongCardHTML(diffSong);
-  assert(diffCardBefore.includes("＋ Melody"), "Unadded song card must show ＋ Melody button");
+  assert(!diffCardBefore.includes("＋ Melody"), "Unadded song card must NOT show extra ＋ Melody button");
+  assert(diffCardBefore.includes("＋ Category"), "Unadded song card must keep clean ＋ Category pill");
   assert.strictEqual(ManualCategoryManager.addSongToCategory(diffSong, "melody").ok, true);
   assert.strictEqual(ManualCategoryManager.getSongsInCategory("melody").length, 4);
-  console.log("[PASS] Test 3: Different song shows ＋ Melody and adds cleanly (4 entries total)");
+  console.log("[PASS] Test 3: Different song stays clean and adds normally (4 entries total)");
 
   // TEST 4: Remix, Live, Cover versions stay strictly SEPARATE
   const remix = { id: "saavn_a_remix", title: "Ammadi Vaalanu (Remix)", artist: "Anirudh Ravichander", album: "Single", duration: 215, source: "jiosaavn" };
@@ -369,7 +370,29 @@ function loadApp(existingStore = {}, mockDb = null) {
   assert.strictEqual(ctxLeg.window.ManualCategoryManager.getSongsInCategory("melody").length, 1, "Legacy duplicates must display only ONCE");
   console.log("[PASS] Test 10: Legacy cross-provider duplicates in storage render strictly ONCE");
 
-  console.log("\n🎉 ALL 10 STRICT MELODY GLOBAL DUPLICATE PREVENTION TESTS PASSED!");
+  // TEST 11: O(1) Mobile Speed Benchmark (500 Melody entries + 50 rendered cards)
+  const perfMap = {};
+  const perfSnaps = {};
+  for (let i = 0; i < 500; i++) {
+    const id = `saavn_perf_${i}`;
+    perfMap[id] = "melody";
+    perfSnaps[id] = { id, title: `Melody Track ${i}`, artist: `Singer ${i % 25}`, album: `Album ${i % 40}`, duration: 220, source: "jiosaavn", isrc: `INPERF${String(i).padStart(6, "0")}` };
+  }
+  const ctxPerf = loadApp({
+    pranesh_hub_manual_categories: JSON.stringify(perfMap),
+    pranesh_hub_manual_category_songs: JSON.stringify(perfSnaps)
+  });
+  // Warm index once, then benchmark 50 song cards against 500 stored Melody entries
+  ctxPerf.window.ManualCategoryManager.findCategoryMatch({ id: "warmup", title: "Warmup", artist: "X" });
+  const t0 = Date.now();
+  for (let i = 0; i < 50; i++) {
+    ctxPerf.createSongCardHTML({ id: `sp_probe_${i}`, title: `Probe Track ${i}`, artist: `Artist ${i}`, album: "Other", duration: 210, source: "spotify" });
+  }
+  const elapsedMs = Date.now() - t0;
+  assert(elapsedMs < 150, `Expected <150ms for 50 cards vs 500 Melody records, got ${elapsedMs}ms`);
+  console.log(`[PASS] Test 11: O(1) indexed render benchmark: 50 cards vs 500 Melody entries in ${elapsedMs}ms`);
+
+  console.log("\n🎉 ALL 11 STRICT MELODY GLOBAL DUPLICATE & MOBILE SPEED TESTS PASSED!");
 })().catch(err => {
   console.error("TEST FAILED:", err);
   process.exit(1);
